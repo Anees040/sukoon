@@ -83,9 +83,28 @@ class MainActivity : FlutterActivity() {
                         PrayerAlarmScheduler.cancelAllAndRestore(this)
                         result.success(null)
                     }
+                    // Raw JSON string rather than a decoded list: the codec stays
+                    // trivial and Dart already parses the payload it writes.
+                    "drainPendingOffsets" -> {
+                        val json = NativeState.pendingOffsets(this)
+                        NativeState.clearPendingOffsets(this)
+                        result.success(json)
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /**
+     * Last line of defence against a stranded silence session.
+     *
+     * If the restore alarm was dropped — app update, force-stop, an OEM battery
+     * manager, exact-alarm access revoked — opening the app un-silences the
+     * phone rather than showing a status card that claims nothing is running.
+     */
+    override fun onResume() {
+        super.onResume()
+        DndController.restoreIfLapsed(this)
     }
 
     private fun buildStatus(): Map<String, Any> {

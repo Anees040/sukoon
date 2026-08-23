@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 
 import 'package:sukoon/constants.dart';
@@ -57,5 +59,32 @@ class AlarmsChannel {
     try {
       await _ch.invokeMethod<void>('cancelAll');
     } catch (_) {}
+  }
+
+  /// Jamat delays the user asked for by tapping "+15m"/"+30m" on the silence
+  /// notification while the app was closed, totalled per prayer key.
+  ///
+  /// Drains the native queue: the receiver cannot write these into Flutter's
+  /// prefs itself (Dart caches them in memory, and the receiver cannot see the
+  /// *effective* offset), so it queues them for [ScheduleSync] to apply.
+  static Future<Map<String, int>> drainPendingOffsets() async {
+    try {
+      final raw = await _ch.invokeMethod<String>('drainPendingOffsets');
+      if (raw == null || raw.isEmpty) return const {};
+      final list = jsonDecode(raw);
+      if (list is! List) return const {};
+      final out = <String, int>{};
+      for (final e in list) {
+        if (e is! Map) continue;
+        final prayer = e['prayer'];
+        final delay = e['delay'];
+        if (prayer is! String || prayer.isEmpty) continue;
+        if (delay is! int || delay <= 0) continue;
+        out[prayer] = (out[prayer] ?? 0) + delay;
+      }
+      return out;
+    } catch (_) {
+      return const {};
+    }
   }
 }

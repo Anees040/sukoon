@@ -64,6 +64,10 @@ object DndController {
                 NotificationManager.INTERRUPTION_FILTER_ALARMS
             )
             NativeState.setSession(ctx, true, endMillis)
+            // Arm the undo in the same breath as the do. Every path that
+            // silences the phone therefore has an alarm that un-silences it —
+            // azan, Masjid Mode, a "+15m" re-silence, a direct Dart call.
+            PrayerAlarmScheduler.armSessionRestore(ctx, endMillis)
             true
         } catch (_: SecurityException) {
             false
@@ -73,6 +77,9 @@ object DndController {
     /** Put the ringer back how we found it. Idempotent. */
     fun restoreRinger(ctx: Context) {
         NotificationManagerCompat.from(ctx).cancel(NOTIF_ID_SILENCE)
+        // Unconditional: a stale session-end alarm should never outlive the
+        // session, and cancelling one that isn't there costs nothing.
+        PrayerAlarmScheduler.cancelSessionRestore(ctx)
         if (!NativeState.sessionActive(ctx)) return
         if (isPolicyAccessGranted(ctx)) {
             val saved = NativeState.savedFilter(ctx)
@@ -88,6 +95,25 @@ object DndController {
             }
         }
         NativeState.setSession(ctx, false, -1L)
+    }
+
+    /**
+     * Watchdog: end a session whose restore never happened.
+     *
+     * Alarms are dropped when the app is updated or force-stopped, OEM battery
+     * managers cull them, and exact-alarm access can be revoked mid-session. Any
+     * of those left the phone in DND with nothing left to switch it back — "it
+     * didn't get back to normal after the silent time passed". Called from
+     * MainActivity.onResume, from a late-firing prayer alarm, and (via
+     * scheduleAll) on boot, clock change and app update.
+     *
+     * Only ever touches a session we started: no session, no action — a user who
+     * turned DND on themselves is left alone.
+     */
+    fun restoreIfLapsed(ctx: Context) {
+        if (!NativeState.sessionActive(ctx)) return
+        if (NativeState.sessionEnd(ctx) > System.currentTimeMillis()) return
+        restoreRinger(ctx)
     }
 
     // ---- notifications ----
@@ -129,6 +155,7 @@ object DndController {
         prayerKey: String? = null,
         delay15Label: String = "+15m",
         delay30Label: String = "+30m",
+        silenceMs: Long = 0L,
     ) {
         ensureChannels(ctx)
         val endPi = PendingIntent.getBroadcast(
@@ -152,22 +179,33 @@ object DndController {
             .setContentIntent(openPi)
             .addAction(0, endLabel, endPi)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            
-        if (!prayerKey.isNullOrEmpty()) {
+
+        // Offered only when the window length is known — a delayed re-silence
+        // must not guess how long to stay quiet (it used to assume 30 minutes).
+        // Request codes 3115/3130 are shared across prayers on purpose: only one
+        // silence card can exist at a time (NOTIF_ID_SILENCE), and
+        // FLAG_UPDATE_CURRENT refreshes the extras with each new one.
+        if (!prayerKey.isNullOrEmpty() && silenceMs > 0L) {
+            val delayIntent = { minutes: Int ->
+                Intent(ctx, DelayJamatReceiver::class.java)
+                    .putExtra("prayer", prayerKey)
+                    .putExtra("delay", minutes)
+                    .putExtra("silenceMs", silenceMs)
+                    .putExtra("title", title)
+                    .putExtra("endLabel", endLabel)
+            }
             val delay15Pi = PendingIntent.getBroadcast(
-                ctx, 3115,
-                Intent(ctx, DelayJamatReceiver::class.java).putExtra("prayer", prayerKey).putExtra("delay", 15),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                ctx, 3115, delayIntent(15),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val delay30Pi = PendingIntent.getBroadcast(
-                ctx, 3130,
-                Intent(ctx, DelayJamatReceiver::class.java).putExtra("prayer", prayerKey).putExtra("delay", 30),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                ctx, 3130, delayIntent(30),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             builder.addAction(0, delay15Label, delay15Pi)
             builder.addAction(0, delay30Label, delay30Pi)
         }
-            
+
         notifySafe(ctx, NOTIF_ID_SILENCE, builder.build())
     }
 

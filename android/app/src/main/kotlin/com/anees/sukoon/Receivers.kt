@@ -1,6 +1,5 @@
 package com.anees.sukoon
 
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -17,7 +16,12 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
         val end = intent.getLongExtra("end", -1L)
-        if (end <= System.currentTimeMillis()) return // fired too late
+        if (end <= System.currentTimeMillis()) {
+            // Fired too late to be worth silencing (Doze, OEM alarm cull). Take
+            // the chance to check nothing was left silenced.
+            DndController.restoreIfLapsed(ctx)
+            return
+        }
         if (!DndController.enableSilenceUntil(ctx, end)) return
         if (intent.getBooleanExtra("notif", true)) {
             DndController.showSilenceNotification(
@@ -28,68 +32,75 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
                 intent.getStringExtra("prayer"),
                 intent.getStringExtra("delay15Label") ?: "+15m",
                 intent.getStringExtra("delay30Label") ?: "+30m",
+                intent.getLongExtra("silenceMs", 0L),
             )
         }
     }
 }
 
-/** 
- * Handles taps on the "+15m" and "+30m" notification actions.
- * Unsilences immediately, updates SharedPreferences so Dart sees the new offset,
- * and schedules a one-off alarm to re-silence later.
+/**
+ * "+15m" / "+30m" on the silence card: jamat has not started yet.
+ *
+ * Un-silences now, queues the delay for Dart to learn from, and arms one delayed
+ * re-silence as long as the window just dismissed.
+ *
+ * Both halves of this used to be broken. The re-silence went straight to
+ * AlarmManager with a hardcoded 30-minute window and **no restore alarm at
+ * all** \u2014 so the phone silenced itself again and stayed that way until some
+ * later prayer's window happened to close. That is the reported "it didn't get
+ * back to normal after the silent time passed". And the learned offset was
+ * written into Flutter's own SharedPreferences from here, where Dart cannot see
+ * it (it caches those values in memory) and where the missing-value default of
+ * 0 meant "+15" wrote 15 over a real 50-minute Fajr offset. Now the re-silence
+ * goes through [PrayerAlarmScheduler.armDelayedSilence] \u2192 enableSilenceUntil,
+ * which arms its own restore, and the delay is queued for ScheduleSync to fold
+ * into the user's actual setting.
  */
 class DelayJamatReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
-        val prayerKey = intent.getStringExtra("prayer")
         val delayMins = intent.getIntExtra("delay", 15)
-        
-        // 1. Immediately restore ringer (user tapped this because it's not jamat yet)
+
+        // The user tapped this because jamat has not started \u2014 give the ringer
+        // back right now.
         DndController.restoreRinger(ctx)
-        
-        // 2. Add to SharedPreferences so Dart reads it next time it opens
-        if (!prayerKey.isNullOrEmpty()) {
-            val prefs = ctx.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            val prefKey = "flutter_jamatOffset_$prayerKey"
-            // Dart's shared_preferences stores ints as Longs natively
-            val currentOffset = prefs.getLong(prefKey, 0L)
-            prefs.edit().putLong(prefKey, currentOffset + delayMins).apply()
+
+        intent.getStringExtra("prayer")?.let {
+            NativeState.appendPendingOffset(ctx, it, delayMins)
         }
-        
-        // 3. Schedule a one-off delayed silence for the remaining time
-        val newStart = System.currentTimeMillis() + delayMins * 60_000L
-        val silenceDuration = 30 * 60_000L // Assume 30 mins for the delayed silence
-        val newEnd = newStart + silenceDuration
-        
-        val si = Intent(ctx, PrayerAlarmReceiver::class.java).setAction(PrayerAlarmScheduler.ACTION_PRAYER_START)
-            .putExtra("end", newEnd)
-            .putExtra("title", "Sukoon \uD83D\uDD4C")
-            .putExtra("body", "") // Let the default strings apply
-            .putExtra("notif", true)
-            .putExtra("endLabel", "End now")
-            // Intentionally not passing prayerKey so the +15m/+30m buttons don't loop endlessly
-            
-        val pi = PendingIntent.getBroadcast(
-            ctx, 5000 + delayMins, si, 
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+        PrayerAlarmScheduler.armDelayedSilence(
+            ctx,
+            delayMinutes = delayMins,
+            silenceMs = intent.getLongExtra("silenceMs", 0L),
+            title = intent.getStringExtra("title") ?: "Sukoon",
+            endLabel = intent.getStringExtra("endLabel") ?: "End now",
+            notif = intent.getBooleanExtra("notif", true),
         )
-        val manager = ctx.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
-        try {
-            if (PrayerAlarmScheduler.canScheduleExact(ctx)) {
-                manager.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, newStart, pi)
-            } else {
-                manager.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, newStart, pi)
-            }
-        } catch (_: SecurityException) {
-            manager.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, newStart, pi)
-        }
     }
 }
 
-/** Window end or End-now tap: put the ringer back. */
+/**
+ * Window end, session end, or an End-now tap: put the ringer back.
+ *
+ * A window restore carries [PrayerAlarmScheduler.EXTRA_FOR_END] and only acts on
+ * the session it was armed for. Without that check it could cut short a *later*
+ * session: a "+15m" re-silence begins at exactly the moment the dismissed
+ * window was due to end, both alarms fire in the same instant, and broadcast
+ * order is not guaranteed — so the phone could un-silence the second it went
+ * quiet, making "+15m" look like it did nothing.
+ *
+ * The session-end alarm and the End-now tap carry no extra, so they always act.
+ */
 class RestoreRingerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        DndController.restoreRinger(context.applicationContext)
+        val ctx = context.applicationContext
+        val forEnd = intent.getLongExtra(PrayerAlarmScheduler.EXTRA_FOR_END, -1L)
+        if (forEnd > 0L && NativeState.sessionActive(ctx)) {
+            val end = NativeState.sessionEnd(ctx)
+            if (end > forEnd + PrayerAlarmScheduler.RESTORE_SLACK_MS) return
+        }
+        DndController.restoreRinger(ctx)
     }
 }
 
@@ -104,11 +115,20 @@ class ReminderReceiver : BroadcastReceiver() {
     }
 }
 
-/** Reboot wipes AlarmManager — re-arm everything from stored JSON. */
+/**
+ * Reboot or app update wipes AlarmManager — re-arm everything from stored JSON.
+ *
+ * MY_PACKAGE_REPLACED matters as much as boot: installing a new build drops
+ * every alarm this app owns, so each closed-test update silently stopped the
+ * silencing (and stranded any running session) until the user next opened the
+ * app. [PrayerAlarmScheduler.scheduleAll] also finishes or re-arms an
+ * interrupted session.
+ */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED &&
             action != "android.intent.action.QUICKBOOT_POWERON"
         ) {
             return

@@ -51,6 +51,14 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
+            <!-- Installing a new build drops every alarm we own, exactly like a
+                 reboot does. Without this, each closed-test update quietly
+                 stopped the silencing (and could strand a running session)
+                 until the user next opened the app. Own filter for clarity:
+                 this is about updates, not boot. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
         </receiver>
         <receiver android:name=".TimezoneChangedReceiver" android:exported="true">
             <intent-filter>

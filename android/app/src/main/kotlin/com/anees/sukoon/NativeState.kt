@@ -2,6 +2,8 @@ package com.anees.sukoon
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Native-side persistent state (SharedPreferences "sukoon_state").
@@ -16,6 +18,10 @@ object NativeState {
     private const val KEY_SAVED_FILTER = "saved_filter"
     private const val KEY_SESSION_ACTIVE = "session_active"
     private const val KEY_SESSION_END = "session_end"
+    private const val KEY_PENDING_OFFSETS = "pending_offsets"
+
+    /** A tap-driven queue can never legitimately get long. */
+    private const val MAX_PENDING_OFFSETS = 40
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -45,5 +51,40 @@ object NativeState {
             .putBoolean(KEY_SESSION_ACTIVE, active)
             .putLong(KEY_SESSION_END, endMillis)
             .apply()
+    }
+
+    // ---- pending jamat delays ----
+
+    /**
+     * Jamat delays the user asked for by tapping "+15m"/"+30m" on the silence
+     * card, waiting for Dart to fold them into its own settings.
+     *
+     * A receiver must not write Flutter's `FlutterSharedPreferences` directly.
+     * Dart holds those values in memory, so a native write stays invisible
+     * until the next cold start and is overwritten by the next Dart write. Worse,
+     * the receiver cannot see Dart's *effective* offset — `Prefs.jamatOffset`
+     * snaps Zuhr/Isha to the next half hour and defaults Fajr to 50 minutes with
+     * nothing stored — so "add 15" read 0 and wrote 15, quietly destroying the
+     * user's real jamat time. Queue it here; ScheduleSync drains and applies it.
+     *
+     * Shape: `[{"prayer":"zuhr","delay":15}, ...]`
+     */
+    fun pendingOffsets(ctx: Context): String =
+        prefs(ctx).getString(KEY_PENDING_OFFSETS, "[]") ?: "[]"
+
+    fun appendPendingOffset(ctx: Context, prayer: String, delayMinutes: Int) {
+        if (prayer.isEmpty() || delayMinutes <= 0) return
+        val arr = try {
+            JSONArray(pendingOffsets(ctx))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        if (arr.length() >= MAX_PENDING_OFFSETS) return
+        arr.put(JSONObject().put("prayer", prayer).put("delay", delayMinutes))
+        prefs(ctx).edit().putString(KEY_PENDING_OFFSETS, arr.toString()).apply()
+    }
+
+    fun clearPendingOffsets(ctx: Context) {
+        prefs(ctx).edit().remove(KEY_PENDING_OFFSETS).apply()
     }
 }

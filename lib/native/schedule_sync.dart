@@ -4,6 +4,7 @@ import 'package:sukoon/core/l10n_ext.dart';
 import 'package:sukoon/core/prefs.dart';
 import 'package:sukoon/l10n/gen/app_localizations.dart';
 import 'package:sukoon/native/alarms_channel.dart';
+import 'package:sukoon/prayer/jamat_offset.dart';
 import 'package:sukoon/prayer/prayer_service.dart';
 import 'package:sukoon/prayer/schedule_payload.dart';
 
@@ -25,6 +26,12 @@ class ScheduleSync {
       method: Prefs.method,
       madhab: Prefs.madhab,
     );
+
+    // Fold in any "+15m"/"+30m" taps from the silence notification BEFORE the
+    // offsets below are read, so the schedule we push already reflects them.
+    if (days.isNotEmpty) {
+      await _learnJamatDelays(days.first.toMap());
+    }
 
     // Apply per-prayer jamat offset: shift each prayer's start time so
     // auto-silent fires at jamat time, not raw adhan time.
@@ -72,5 +79,30 @@ class ScheduleSync {
     );
 
     await AlarmsChannel.syncSchedule(jsonEncode(payload));
+  }
+
+  /// Apply jamat delays tapped on the silence notification while the app was
+  /// closed.
+  ///
+  /// The receiver queues raw minute counts because it cannot resolve the
+  /// *effective* offset (`Prefs.jamatOffset` snaps Zuhr/Isha to the next half
+  /// hour and defaults Fajr to 50 with nothing stored) and cannot see Dart's
+  /// in-memory prefs cache. It used to write Flutter's prefs directly, reading
+  /// a missing value as 0 and overwriting a real 50-minute Fajr offset with 15.
+  static Future<void> _learnJamatDelays(
+    Map<String, DateTime> todayAdhans,
+  ) async {
+    final pending = await AlarmsChannel.drainPendingOffsets();
+    for (final entry in pending.entries) {
+      final adhan = todayAdhans[entry.key];
+      if (adhan == null) continue; // unknown key — drop it rather than guess
+      await Prefs.setJamatOffset(
+        entry.key,
+        learnJamatOffset(
+          effective: Prefs.jamatOffset(entry.key, adhan),
+          delayMinutes: entry.value,
+        ),
+      );
+    }
   }
 }

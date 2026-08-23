@@ -16,18 +16,42 @@ import java.util.Date
  * receivers call straight into here.
  *
  * Request codes (stable, cancelled by recreating matching PendingIntents):
- *   1000+i silence starts · 2000+i ringer restores · 3000 manual end
- *   4000 nightly reminder · 6000+i pre-azan heads-ups
+ *   1000+i silence starts · 2000+i ringer restores · 3000 manual end (legacy)
+ *   3001 session end · 4000 nightly reminder · 5015/5030 delayed re-silence
+ *   6000+i pre-azan heads-ups
+ *
+ * The session-end code is deliberately outside the 2000 block that
+ * [cancelScheduledAlarms] sweeps: the alarm that un-silences a *running*
+ * session must survive a reschedule, or the phone stays silent.
  */
 object PrayerAlarmScheduler {
     const val ACTION_PRAYER_START = "com.anees.sukoon.PRAYER_START"
     const val ACTION_RESTORE = "com.anees.sukoon.RESTORE"
     const val ACTION_REMINDER = "com.anees.sukoon.REMINDER"
 
+    /**
+     * On a window restore: the session end that restore was armed for.
+     *
+     * Lets [RestoreRingerReceiver] tell "end the window I was armed for" from
+     * "end whatever is running now". Absent (or ≤ 0) means unconditional — the
+     * End-now tap and the session-end alarm both want that.
+     */
+    const val EXTRA_FOR_END = "forEnd"
+
+    /** Clock jitter allowance when comparing a restore against the session. */
+    const val RESTORE_SLACK_MS = 60_000L
+
     private const val RC_START_BASE = 1000
     private const val RC_END_BASE = 2000
+
+    /** Older builds armed the Masjid-Mode end here. Cancelled, never armed. */
     private const val RC_MANUAL_END = 3000
+
+    /** The one alarm that ends whatever silence session is running. */
+    private const val RC_SESSION_END = 3001
     private const val RC_REMINDER = 4000
+    private const val RC_RESILENCE_15 = 5015
+    private const val RC_RESILENCE_30 = 5030
     private const val RC_PRE_BASE = 6000
 
     /** 7 days × 5 prayers = 35; headroom for safety. */
@@ -88,10 +112,110 @@ object PrayerAlarmScheduler {
         manager.cancel(broadcastPi(ctx, RC_REMINDER, reminderIntent(ctx)))
     }
 
+    // ---- session end: the alarm that un-silences the phone ----
+
+    /**
+     * Arm the alarm that ends the running silence session.
+     *
+     * Called by [DndController.enableSilenceUntil] itself, so *whatever*
+     * silenced the phone — an azan alarm, Masjid Mode, a "+15m" re-silence, a
+     * Dart call — the alarm that undoes it exists. Restores used to be armed
+     * only from payload instants, which meant any silence that did not come from
+     * a payload instant had nothing to end it, and the phone stayed quiet until
+     * the next prayer's window closed.
+     *
+     * [RC_SESSION_END] sits outside the block [cancelScheduledAlarms] sweeps, so
+     * a reschedule mid-session cannot cancel the way back to normal.
+     */
+    fun armSessionRestore(ctx: Context, endMillis: Long) {
+        exactOrBest(
+            ctx,
+            endMillis,
+            broadcastPi(ctx, RC_SESSION_END, restoreIntent(ctx)),
+        )
+    }
+
+    fun cancelSessionRestore(ctx: Context) {
+        val manager = am(ctx)
+        manager.cancel(broadcastPi(ctx, RC_SESSION_END, restoreIntent(ctx)))
+        manager.cancel(broadcastPi(ctx, RC_MANUAL_END, restoreIntent(ctx)))
+    }
+
+    /**
+     * Make the armed alarms agree with the stored session.
+     *
+     * Runs at the end of every [scheduleAll] — so app open, reboot, clock change
+     * and app update all heal a session whose restore alarm went missing. An app
+     * update or force-stop drops every alarm, and OEM battery managers cull
+     * them; that left the phone in DND with nothing to switch it back, while the
+     * app's own status card insisted no session was running.
+     */
+    private fun reconcileSession(ctx: Context) {
+        if (!NativeState.sessionActive(ctx)) return
+        val end = NativeState.sessionEnd(ctx)
+        if (end <= System.currentTimeMillis()) {
+            DndController.restoreRinger(ctx)
+        } else {
+            armSessionRestore(ctx, end)
+        }
+    }
+
+    // ---- delayed re-silence ("+15m" / "+30m") ----
+
+    /**
+     * Silence again [delayMinutes] from now, for the same length as the window
+     * the user just dismissed.
+     *
+     * Fixed request codes rather than `5000 + minutes`, so [cancelDelayedSilence]
+     * can actually reach them: the old code could arm an alarm that the master
+     * switch had no way to cancel, which then silenced the phone after the user
+     * had turned the whole feature off.
+     */
+    fun armDelayedSilence(
+        ctx: Context,
+        delayMinutes: Int,
+        silenceMs: Long,
+        title: String,
+        endLabel: String,
+        notif: Boolean,
+    ) {
+        if (delayMinutes <= 0 || silenceMs <= 0L) return
+        val start = System.currentTimeMillis() + delayMinutes * 60_000L
+        val si = startIntent(ctx)
+            .putExtra("end", start + silenceMs)
+            .putExtra("silenceMs", silenceMs)
+            .putExtra("title", title)
+            .putExtra("body", "")
+            .putExtra("notif", notif)
+            .putExtra("endLabel", endLabel)
+        // No "prayer" extra on purpose: the delayed card carries no +15/+30
+        // buttons, so a window cannot be pushed round the clock indefinitely.
+        exactOrBest(ctx, start, broadcastPi(ctx, rcForDelay(delayMinutes), si))
+    }
+
+    private fun rcForDelay(minutes: Int) =
+        if (minutes >= 30) RC_RESILENCE_30 else RC_RESILENCE_15
+
+    fun cancelDelayedSilence(ctx: Context) {
+        val manager = am(ctx)
+        manager.cancel(broadcastPi(ctx, RC_RESILENCE_15, startIntent(ctx)))
+        manager.cancel(broadcastPi(ctx, RC_RESILENCE_30, startIntent(ctx)))
+    }
+
     // ---- the big one ----
 
     fun scheduleAll(ctx: Context) {
         cancelScheduledAlarms(ctx)
+        try {
+            armFromPayload(ctx)
+        } finally {
+            // Always, even when there is no payload or the master switch is off:
+            // a phone left silenced must get its ringer back regardless.
+            reconcileSession(ctx)
+        }
+    }
+
+    private fun armFromPayload(ctx: Context) {
         val json = NativeState.scheduleJson(ctx) ?: return
         val payload = try {
             JSONObject(json)
@@ -126,6 +250,9 @@ object PrayerAlarmScheduler {
                 val si = startIntent(ctx)
                     .putExtra("prayer", inst.optString("prayer"))
                     .putExtra("end", end)
+                    // Lets the "+15m"/"+30m" actions re-silence for the same
+                    // length instead of the old hardcoded 30 minutes.
+                    .putExtra("silenceMs", end - start)
                     .putExtra("title", inst.optString("notifTitle"))
                     .putExtra("body", inst.optString("notifBody"))
                     .putExtra("notif", notifEnabled)
@@ -147,8 +274,18 @@ object PrayerAlarmScheduler {
             }
 
             // Restore alarm is armed even when start already passed — it is
-            // the safety net that un-silences the phone.
-            exactOrBest(ctx, end, broadcastPi(ctx, RC_END_BASE + idx, restoreIntent(ctx)))
+            // the safety net that un-silences the phone. Tagged with the end it
+            // belongs to, so it cannot cut short a *later* session (a "+15m"
+            // re-silence starts exactly when this one was due to end).
+            exactOrBest(
+                ctx,
+                end,
+                broadcastPi(
+                    ctx,
+                    RC_END_BASE + idx,
+                    restoreIntent(ctx).putExtra(EXTRA_FOR_END, end),
+                ),
+            )
             idx++
         }
 
@@ -178,6 +315,7 @@ object PrayerAlarmScheduler {
 
     fun startManualSilence(ctx: Context, minutes: Int): Boolean {
         val end = System.currentTimeMillis() + minutes * 60_000L
+        // enableSilenceUntil arms the session-end restore itself.
         if (!DndController.enableSilenceUntil(ctx, end)) return false
 
         val endLabel = try {
@@ -189,32 +327,26 @@ object PrayerAlarmScheduler {
 
         val until = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(end))
         DndController.showSilenceNotification(ctx, "Sukoon \uD83D\uDD4C", until, endLabel)
-        exactOrBest(ctx, end, broadcastPi(ctx, RC_MANUAL_END, restoreIntent(ctx)))
         return true
     }
 
     fun cancelManualSilence(ctx: Context) {
-        am(ctx).cancel(broadcastPi(ctx, RC_MANUAL_END, restoreIntent(ctx)))
+        // restoreRinger cancels the session-end alarm.
         DndController.restoreRinger(ctx)
     }
 
     /** Master switch off: drop every alarm and un-silence if needed. */
     fun cancelAllAndRestore(ctx: Context) {
         cancelScheduledAlarms(ctx)
-        am(ctx).cancel(broadcastPi(ctx, RC_MANUAL_END, restoreIntent(ctx)))
+        // A pending "+15m" re-silence would otherwise fire after the user turned
+        // the feature off.
+        cancelDelayedSilence(ctx)
         DndController.restoreRinger(ctx)
     }
 
-    /** After reboot/time change: re-arm alarms, finish interrupted sessions. */
-    fun rescheduleAfterBoot(ctx: Context) {
-        scheduleAll(ctx)
-        if (NativeState.sessionActive(ctx)) {
-            val end = NativeState.sessionEnd(ctx)
-            if (end <= System.currentTimeMillis()) {
-                DndController.restoreRinger(ctx)
-            } else {
-                exactOrBest(ctx, end, broadcastPi(ctx, RC_MANUAL_END, restoreIntent(ctx)))
-            }
-        }
-    }
+    /**
+     * After reboot, clock change or app update: re-arm everything.
+     * [scheduleAll] also finishes or re-arms an interrupted session.
+     */
+    fun rescheduleAfterBoot(ctx: Context) = scheduleAll(ctx)
 }

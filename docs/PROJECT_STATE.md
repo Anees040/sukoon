@@ -35,7 +35,7 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
 | V-5 Urdu/RTL audit | every screen in ur, COPY_REVIEW | ⬜ pending |
 | V-6 release | icons, splash, keystore, aab, size | ⬜ pending |
 | **Review-fix A** | qaza double-increment + auto-miss | ✅ done (2026-08-24) · analyze 0 issues, 114 tests pass |
-| Review-fix B | stuck-silent: restore alarms never armed | ⬜ pending |
+| Review-fix B | stuck-silent: restore alarms never armed | ✅ done (2026-08-24) · analyze 0 issues, 121 tests pass |
 | Review-fix C | real phone notifications + 30-day smart schedule | ⬜ pending |
 | Review-fix D | professional compass (native rotation vector) | ⬜ pending |
 | Review-fix E | polish sweep + final green gate | ⬜ pending |
@@ -269,4 +269,132 @@ bundled Nastaliq font. This wave's own cost is the +39 KB of Dart. Play download
 is ~13 MB after debug symbols are stripped, one ABI per device — under the 25 MB
 cap, though the 12–18 MB budget line is now touching its ceiling: **V-6 should
 re-crush the res PNGs and drop the undeclared Medium/SemiBold .ttf files.**
+
+---
+
+### Review-fix B · 2026-08-24 — the phone always gets its ringer back
+
+**Reported:** "when mobile got into silent in namaz time it didn't get back to
+normal after the silent time passed."
+
+**Root cause — six separate ways the ringer could be left off**, not one bug:
+
+1. `DndController.enableSilenceUntil` armed **no restore of its own**. The only
+   restores in the app were the payload-derived `2000+i` alarms. So any silence
+   that did not originate from a payload instant — Masjid Mode, a "+15m"
+   re-silence, a direct Dart `enableSilence` call — had nothing scheduled to
+   undo it, and the phone stayed quiet until some later prayer's window happened
+   to close.
+2. `DelayJamatReceiver`'s re-silence armed **no restore at all** — it went
+   straight to AlarmManager with its own PendingIntent. This is the guaranteed
+   stuck path and the most likely thing the tester actually hit.
+3. `cancelAllAndRestore` (master switch off) never cancelled that `5000+delay`
+   alarm, because the request code depended on the delay. A pending re-silence
+   could therefore silence the phone *after* the user turned the whole feature
+   off — with nothing to end it.
+4. No `MY_PACKAGE_REPLACED` receiver: installing a new build drops every alarm
+   this app owns, so each closed-test update silently stopped the silencing and
+   could strand a running session until the user next opened the app.
+5. No watchdog on app open. `buildStatus()` reports
+   `active = sessionActive && end > now`, so a session whose restore was lost
+   rendered as "nothing running" while DND stayed on — the app showed a clean
+   status card next to a silent phone and never healed itself.
+6. `DelayJamatReceiver` wrote `flutter_jamatOffset_<prayer>` into Flutter's own
+   SharedPreferences. Dart caches those in memory, so the write was invisible
+   until the next cold start and lost to the next Dart write — and the receiver
+   read the *raw* pref, which is absent for a prayer the user never set, so
+   "+15" computed `0 + 15` and replaced Fajr's real 50-minute jamat delay with
+   15, pulling every following Fajr silence 35 minutes early.
+
+**Fix — the alarm that un-silences is created by the call that silences.**
+`enableSilenceUntil` now arms it itself, on a dedicated request code
+(`RC_SESSION_END = 3001`) deliberately outside the `2000` block that
+`cancelScheduledAlarms` sweeps, so a reschedule mid-session cannot cancel the
+way back to normal. Same shape as Review-fix A: make it structural rather than
+something every call site has to remember.
+
+- android/…/DndController.kt: `enableSilenceUntil` arms the session restore;
+  `restoreRinger` cancels it unconditionally (a stale end-alarm must never
+  outlive its session); new `restoreIfLapsed(ctx)` watchdog ends a session whose
+  end has passed and touches nothing otherwise — a user who enabled DND
+  themselves is left alone. `showSilenceNotification` takes `silenceMs` and
+  offers "+15m"/"+30m" only when the window length is actually known.
+- android/…/PrayerAlarmScheduler.kt: `armSessionRestore` / `cancelSessionRestore`;
+  `armDelayedSilence` owns the re-silence on fixed codes (`5015`/`5030`) that
+  `cancelDelayedSilence` can genuinely reach; `scheduleAll` wraps
+  `armFromPayload` in `try/finally { reconcileSession }`, so app open, reboot,
+  clock change and app update all finish or re-arm an interrupted session **even
+  when there is no payload or the master switch is off**. Start intents now
+  carry `silenceMs` (`end - start`), so a delayed re-silence lasts as long as the
+  window it replaced instead of a hardcoded 30 minutes.
+- android/…/Receivers.kt: `DelayJamatReceiver` rewritten — restores, queues the
+  delay in native state, delegates to `armDelayedSilence` (which silences via
+  `enableSilenceUntil`, so the restore exists). `PrayerAlarmReceiver` calls
+  `restoreIfLapsed` when it fires too late to silence, instead of returning
+  silently. `BootReceiver` accepts `ACTION_MY_PACKAGE_REPLACED`.
+  `RestoreRingerReceiver` gained the collision guard below.
+- android/…/NativeState.kt: `pendingOffsets` / `appendPendingOffset` /
+  `clearPendingOffsets` — a bounded (40-entry) queue in `sukoon_state`, the
+  receiver-safe replacement for writing Flutter's prefs.
+- android/…/MainActivity.kt: `onResume` → `restoreIfLapsed`; new
+  `drainPendingOffsets` method on `sukoon/alarms` (returns raw JSON, then
+  clears — the read-then-clear race can lose at most one tap and is preferred
+  over holding the queue open).
+- AndroidManifest.xml: second `<intent-filter>` on `.BootReceiver` for
+  `MY_PACKAGE_REPLACED`.
+- lib/prayer/jamat_offset.dart (new, pure) + lib/native/alarms_channel.dart
+  (`drainPendingOffsets`) + lib/native/schedule_sync.dart (`_learnJamatDelays`,
+  called before the offsets are read so the pushed schedule already reflects the
+  taps): the delay is added to the **effective** offset that
+  `Prefs.jamatOffset` resolves, and clamped to the settings slider's 90-minute
+  ceiling so a learned value is always one the user can see and undo.
+
+**One more collision, found while wiring the above and fixed here.** A "+15m"
+re-silence begins at exactly the instant the dismissed window was due to end, so
+the window's own `2000+i` restore and the new silence fire together — and
+broadcast order is not guaranteed. The restore could land second and un-silence
+the phone the moment it went quiet, making "+15m" look like it did nothing.
+Window restores now carry `EXTRA_FOR_END` and skip when the running session ends
+more than `RESTORE_SLACK_MS` (60 s) later than the end they were armed for. This
+can only ever defer to a *later* session, and every session has its own
+`RC_SESSION_END` alarm — so the guard cannot leave a phone silent. The End-now
+tap and the session-end alarm carry no extra and always act.
+
+**Tests: 114 → 121.** `flutter analyze`: 0 issues. Kotlin compiles (verified by
+the release AAB build).
+- test/jamat_offset_test.dart (new, pure): "+15m" on Fajr lands on 65, not 15 —
+  the exact regression from fault 6; accumulation across taps; clamped to the
+  slider ceiling; a nonsensical delay is a no-op; an out-of-range stored value is
+  pulled back into range.
+
+The Kotlin changes are alarm/DND behaviour with no seam a unit test can reach
+(that is the point of the design — no Flutter engine in the receivers), so they
+are covered by the phone script below rather than by tests. Nothing was weakened
+to get green: `test/schedule_payload_test.dart` still asserts `version == 1`
+because `silenceMs` is derived natively as `end - start` and the payload shape
+did not change.
+
+**Behaviour changes a tester will notice:**
+- Opening the app un-silences a phone whose silence window has passed, instead
+  of showing "no session" beside a silent phone.
+- "+15m"/"+30m" now silences again for the same length as the window it
+  replaced (was always 30 minutes), and the learned jamat delay is added to the
+  real current value rather than overwriting it.
+- The buttons no longer appear on the delayed card itself — one push per window,
+  so a window cannot be walked round the clock.
+- Installing a new build no longer stops the silencing until the app is opened.
+
+**Size after Review-fix B.** Same arm64-only command:
+
+| Slice | Review-fix A | Review-fix B | Δ |
+|---|---|---|---|
+| **app-release.aab total** | **19.0 MB** | **19.0 MB** | **—** |
+| ├ base/lib (native, arm64) | 8 MB | 8 MB | — |
+| ├ base/dex | 555 KB | 556 KB | +1 KB |
+| ├ base/assets | 676 KB | 676 KB | — |
+| ├ base/res | 3 MB | 3 MB | — |
+| └ package:sukoon (our Dart) | 269 KB | 271 KB | **+2 KB** |
+
+Flat: +1 KB of Kotlin, +2 KB of Dart. The res/font situation from Review-fix A
+is unchanged and still V-6's job.
 
