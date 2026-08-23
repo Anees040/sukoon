@@ -5,13 +5,16 @@ library;
 class AppInfo {
   static const appName = 'Sukoon';
   static const appNameUrdu = 'سکون';
-  static const version = '0.9.1';
+  static const version = '0.9.2';
 }
 
 /// MethodChannel names — must match MainActivity.kt exactly.
 class Channels {
   static const dnd = 'sukoon/dnd';
   static const alarms = 'sukoon/alarms';
+
+  /// EventChannel — native rotation-vector compass stream.
+  static const compass = 'sukoon/compass';
 }
 
 /// Prayer keys used across DB rows, JSON payloads and l10n lookups.
@@ -59,6 +62,22 @@ class PrefKeys {
   static const favoriteCities = 'favoriteCities';
   static const qazaWizardDone = 'qazaWizardDone';
   static const jamatOffsetPrefix = 'jamatOffset_'; // + prayer key → int minutes
+
+  /// First day the tracker is allowed to auto-mark misses (yyyy-MM-dd).
+  /// Set once, on first run — a fresh install never backfills history.
+  static const trackingStart = 'trackingStart';
+
+  /// Last date whose prayer windows have ALL closed and been scanned
+  /// (yyyy-MM-dd). The auto-miss sweep never looks before this.
+  static const autoMissThrough = 'autoMissThrough';
+
+  /// Per-prayer "did you pray?" nudges after each jamat window.
+  static const logReminderEnabled = 'logReminderEnabled';
+
+  /// Nightly "log today's namaz" nudge.
+  static const nightLogEnabled = 'nightLogEnabled';
+  static const nightLogHour = 'nightLogHour';
+  static const nightLogMinute = 'nightLogMinute';
 }
 
 class Defaults {
@@ -75,6 +94,25 @@ class Defaults {
   static const minutesPerQaza = 5;
   static const reminderHour = 21; // 9:00 PM
   static const reminderMinute = 0;
+
+  /// Nightly "log today's namaz" nudge — after Isha everywhere in Pakistan,
+  /// early enough that people are still awake.
+  static const nightLogHour = 21;
+  static const nightLogMinute = 45;
+
+  /// Minutes after the silence window closes before asking "did you pray X?".
+  static const logReminderDelayMinutes = 10;
+
+  /// How many days of prayer instants get written into native state. The daily
+  /// roll alarm re-arms from this store, so the app keeps silencing correctly
+  /// for this long without ever being opened.
+  static const scheduleHorizonDays = 30;
+
+  /// How far ahead AlarmManager actually holds alarms. Re-armed every night.
+  static const armHorizonHours = 48;
+
+  /// Longest stretch the auto-miss sweep will reconstruct in one pass.
+  static const autoMissMaxCatchupDays = 60;
 
   /// Default jamat delay (minutes after adhan) per prayer — based on typical
   /// Pakistani masjid schedules. Users can tune these in Settings.

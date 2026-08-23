@@ -4,7 +4,7 @@
 > at the end of every wave. This is the single source of truth for progress.
 
 **App:** Sukoon — auto-silent at prayer times + namaz tracker + qaza-e-umri + qibla + PK cities · EN/UR
-**Package:** `com.anees.sukoon` · **Version:** 0.9.0+1 · **Budget:** 12–18 MB (cap 25)
+**Package:** `com.anees.sukoon` · **Version:** 0.9.2+3 · **Budget:** 12–18 MB (cap 25)
 **Gates:** Aug 23 (closed test live, ≥12 testers) · Sep 6 (production submitted)
 **Generated:** v0 codebase written by Notion AI on Aug 11, 2026 — **never compiled**.
 Expect real compile/analyze errors in V-1. That is normal and planned.
@@ -34,6 +34,11 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
 | V-4 qibla+cities+notifs | compass, city times, reminders | ⬜ pending |
 | V-5 Urdu/RTL audit | every screen in ur, COPY_REVIEW | ⬜ pending |
 | V-6 release | icons, splash, keystore, aab, size | ⬜ pending |
+| **Review-fix A** | qaza double-increment + auto-miss | ✅ done (2026-08-24) · analyze 0 issues, 114 tests pass |
+| Review-fix B | stuck-silent: restore alarms never armed | ⬜ pending |
+| Review-fix C | real phone notifications + 30-day smart schedule | ⬜ pending |
+| Review-fix D | professional compass (native rotation vector) | ⬜ pending |
+| Review-fix E | polish sweep + final green gate | ⬜ pending |
 
 ## Decision log (v0 deviations from Master Plan — intentional)
 
@@ -44,8 +49,11 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
    Deductions apply before the prayed-fraction (master plan §4 ordered it
    after). Deduct-first is more generous to the user and easier to defend;
    the explainer screen describes exactly this order.
-3. **No bundled Urdu font (0 MB).** System fallback + `height: 1.9`.
-   Upgrade path documented in assets/fonts/FONTS.md.
+3. ~~**No bundled Urdu font (0 MB).** System fallback + `height: 1.9`.~~
+   **SUPERSEDED (pre-Wave A):** NotoNastaliqUrdu Regular + Bold are now declared
+   in pubspec and bundled (~1 MB raw / ~556 KB in the AAB) — OEM Urdu fallbacks
+   were rendering naskh, not Nastaliq. Medium + SemiBold sit in assets/fonts/
+   undeclared, so they cost nothing; delete them for tidiness.
 4. **Compass:** `sensors_plus` rotation-vector math instead of the
    flutter_qiblah package (one less transitive dependency; qibla_math.dart
    is ours and unit-tested).
@@ -139,4 +147,126 @@ future waves against **15.6 MB** using the same single-ABI command.
 Also verified by this build: **the Kotlin/native side compiles** (MainActivity,
 NativeState, DndController, PrayerAlarmScheduler + all five receivers) — it had
 never been through a Gradle build before. Runtime behaviour is still V-2's job.
+
+---
+
+### Review-fix A · 2026-08-24 — qaza ledger stops creeping upward
+
+**Reported:** "as I missed some prayer it automatically increments the one qaza
+namaz that I missed. but bug is that when I open app and then close and then
+again open it increments 1 again of same that prayer." Also: an unmarked prayer
+should become a miss on its own, and correcting it to prayed/jama'at should take
+the debt back off.
+
+**Root cause — three faults stacked, not one:**
+1. `_autoMissedKeys` was a `Set` living on the tracker widget's state. It died
+   with the widget, so every launch re-detected the same prayer as new.
+2. Auto-miss never wrote a `prayer_log` row, so `dayLog[prayer]` stayed `null`
+   forever — the detector could never see its own past work.
+3. `qaza_state.initial_owed` was a mutated counter with no provenance: nothing
+   recorded *which* prayer on *which* day it had already counted.
+
+**Fix — remove the counter from the equation.** The ledger is now derived:
+`owed = initial_owed (wizard estimate only) + COUNT(qaza_missed rows)`. Nothing
+increments, so the number cannot depend on how many times the app was opened.
+`PRIMARY KEY(date, prayer)` on `qaza_missed` makes that structural, not careful.
+
+- lib/data/db.dart: schemaVersion 1 → **2**. New `qaza_missed(date, prayer,
+  PK(date,prayer))` + `idx_qaza_missed_prayer`; `prayer_log` gains
+  `auto INTEGER NOT NULL DEFAULT 0` (1 = swept, 0 = user tap — provenance only).
+  `pending_missed` dropped. Hand-written `_v1ToV2` migration, below.
+- lib/data/qaza_repository.dart: `reconcileDate` / `reconcileDates` compute the
+  desired missed-set for a day, diff it against the rows that exist, and
+  insert/delete inside one transaction. Returns `true` only when something
+  actually changed. `QazaPrayerState` splits `estimate` / `trackerMissed` /
+  `owed` / `repaid` / `remaining` (clamped at 0).
+- lib/prayer/prayer_window.dart (pure): a prayer's deadline is its **window
+  end**, not its own adhan — fajr→sunrise, zuhr→asr, asr→maghrib,
+  maghrib→isha, isha→next fajr (1-hour fallback if next Fajr isn't after Isha).
+  This alone killed a second bug: logging a 12:35 Zuhr at 4 PM used to read as
+  a miss.
+- lib/data/auto_miss_service.dart (new): the sweep. Cursor is
+  `Prefs.trackingStart` (a fresh install never back-fills history) resuming at
+  `Prefs.autoMissThrough + 1`, capped at `Defaults.autoMissMaxCatchupDays = 60`,
+  and it `break`s at the first day that is still open. Overlapping calls share
+  one `Future` (`_inFlight`) so launch + tab-build don't race.
+- lib/data/prayer_log_repository.dart: `markMissedIfUnlogged` uses
+  `INSERT OR IGNORE`, so the sweep can **never** overwrite a status the user set.
+  Auto-missed prayers now persist a real row → they finally appear in the
+  tracker UI, the heatmap and `stats.missedCount`.
+- lib/features/shell/app_shell.dart: sweep runs at bootstrap step 3 and on
+  `resumed`, wrapped in try/catch — a ledger problem must not take the app down.
+- lib/features/tracker/tracker_screen.dart: `WidgetsBindingObserver` re-sweeps
+  on resume (the tab lives in an `IndexedStack` and is never rebuilt); a tap
+  cycles `null → prayed → jamaat → missed → null` while the window is open and
+  `prayed → jamaat → missed →` (no null) once it has closed; future days are
+  read-only.
+- lib/features/qaza/{wizard,qaza_screen,dashboard}.dart: both entry points call
+  `initLedger` (replaces the estimate, keeps repayments and tracker misses). The
+  wizard's witr answer now writes `Prefs.setWitrEnabled`. The dashboard sums
+  per-prayer `remaining` and clamps `pct` — repaying a tracker miss and *then*
+  correcting it to prayed can leave `repaid > owed`, which used to render as a
+  negative.
+
+**v1 → v2 migration, and what it honestly cannot recover.** v1's *explicit*
+misses left `prayer_log` rows, so they are recoverable: each is copied into
+`qaza_missed` and 1 is taken back off `initial_owed` (floored at 0), landing the
+derived total on exactly the number the user saw yesterday — Isha mirrors witr,
+`pending_missed` rows copy across as-is since v1 never folded them in. v1's
+*auto-detect* increments left no row at all and are indistinguishable from a
+wizard estimate, so whatever inflation they caused stays in `initial_owed`. A
+closed-test user corrects it once in the ledger editor and it can never drift
+again. `test/db_migration_test.dart` pins all of this.
+
+**Tests: 58 → 114, all passing.** `flutter analyze`: 0 issues.
+- test/prayer_window_test.dart (new, pure): window ends, `lapsedUnlogged`,
+  `dayFullyLapsed`, `windowOpen` — including "Zuhr does NOT end at its own
+  adhan" and the degenerate next-Fajr fallback.
+- test/qaza_ledger_test.dart (new): **200 reconciles of one missed prayer still
+  count 1**; the full "6 launches → 1 debt → user taps prayed → 6 more launches
+  → still 0" story; corrections both ways; witr mirroring; excuse round-trip;
+  repay cap/undo; `remaining` never negative.
+- test/db_migration_test.dart (new): v1→v2 with a realistic seeded install —
+  visible total unchanged, repayments intact, exact `qaza_missed` row set,
+  prayed rows never become debt, counter never unwinds below 0, and the upgraded
+  DB is idempotent across 20 reconciles.
+- test/support/test_db.dart (new, test-only): `sqflite_common_ffi` gives
+  `flutter test` a real SQLite engine, so migrations run against the same SQL
+  the phone runs. Dev dependency, never imported by `lib/` → 0 bytes shipped.
+  (No `sqlite3.dll` needed: sqlite3 3.x supplies SQLite via Dart native build
+  hooks, and `package:sqlite3/open.dart` no longer exists.)
+
+**Behaviour changes a tester will notice (call these out at hand-off):**
+- Prayers left unmarked past their window now turn "missed" by themselves.
+  Marking one prayed/jama'at afterwards removes the qaza again.
+- `Defaults.jamatOffset` for **Fajr is now 50 min (was 45)**; Asr snaps to 15,
+  Zuhr/Isha snap to 30.
+- Anyone upgrading from the closed-test build should sanity-check their qaza
+  numbers once (see the migration note above) and edit if needed.
+
+**Decision taken during the fix (flagged for review):**
+8. **Qaza ledger is derived, never incremented.** The tracker's contribution is
+   `COUNT(qaza_missed)`, computed on read. Anything that wants to change the
+   count must add or remove a `(date, prayer)` row — never `UPDATE … + 1`.
+   `initial_owed` belongs to the wizard/manual estimate alone.
+
+**Size after Review-fix A.** Same arm64-only command as the baseline:
+
+| Slice | V-1 | Review-fix A | Δ |
+|---|---|---|---|
+| **app-release.aab total** | **15.6 MB** | **19.0 MB** | **+3.4 MB** |
+| ├ debug symbols (NOT in the user download) | 6 MB | 6 MB | — |
+| ├ base/lib (native, arm64) | 8 MB | 8 MB | — |
+| ├ base/dex | 555 KB | 555 KB | — |
+| ├ base/assets | 120 KB | 676 KB | +556 KB |
+| ├ base/res | *(not recorded at V-1)* | 3 MB | — |
+| └ package:sukoon (our Dart) | 230 KB | 269 KB | **+39 KB** |
+
+The +3.4 MB is **not** this wave's code: `android/app/src/main/res` holds 3.65 MB
+of launcher-icon + splash densities (flutter_launcher_icons and
+flutter_native_splash both ran after the V-1 build), and base/assets grew by the
+bundled Nastaliq font. This wave's own cost is the +39 KB of Dart. Play download
+is ~13 MB after debug symbols are stripped, one ABI per device — under the 25 MB
+cap, though the 12–18 MB budget line is now touching its ceiling: **V-6 should
+re-crush the res PNGs and drop the undeclared Medium/SemiBold .ttf files.**
 

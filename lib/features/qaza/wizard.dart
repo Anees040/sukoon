@@ -93,7 +93,10 @@ class _QazaWizardState extends State<QazaWizard> {
 
   Future<void> _confirm() async {
     await QazaRepository.initLedger(_edited);
-    await QazaRepository.consumePendingMissed();
+    // The wizard's witr answer is the app's witr answer — otherwise the tracker
+    // would keep owing witr after the user said they don't pray it (or stop
+    // owing it when they said they do).
+    await Prefs.setWitrEnabled(_includeWitr);
     await Prefs.setQazaWizardDone(true);
     if (mounted) Navigator.of(context).pop();
   }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:sukoon/core/location.dart';
 import 'package:sukoon/core/prefs.dart';
+import 'package:sukoon/data/auto_miss_service.dart';
 import 'package:sukoon/features/home/home_screen.dart';
 import 'package:sukoon/features/qaza/qaza_screen.dart';
 import 'package:sukoon/features/qibla/qibla_screen.dart';
@@ -54,11 +55,16 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     //    GPS is opt-in from Settings.
     await LocationService.refresh(silent: true);
 
-    // 3. Push the 7-day schedule to the native side.
+    // 3. Catch up the qaza ledger on prayers whose window closed unlogged.
+    //    Runs here, not only on the tracker tab, so the count is right even if
+    //    the user never opens that tab. Idempotent — see AutoMissService.
+    await _sweep();
+
+    // 4. Push the schedule to the native side.
     if (!mounted) return;
     await ScheduleSync.push(AppLocalizations.of(context));
 
-    // 4. One-time battery-exemption sheet, only when core is granted.
+    // 5. One-time battery-exemption sheet, only when core is granted.
     if (!Prefs.batterySheetShown) {
       final st = await DndChannel.getStatus();
       if (st.policyGranted &&
@@ -71,12 +77,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
   }
 
+  /// Never let a ledger problem take the whole app down on launch.
+  Future<void> _sweep() async {
+    try {
+      await AutoMissService.run();
+    } catch (e, st) {
+      debugPrint('Auto-miss sweep failed: $e\n$st');
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
       // Settings may have changed outside the app (permission toggles),
-      // and the schedule shrinks as time passes — refresh both.
+      // and the schedule shrinks as time passes — refresh both. The sweep
+      // catches prayers whose window closed while the app was backgrounded.
       setState(() {});
+      _sweep();
       ScheduleSync.push(AppLocalizations.of(context));
     }
   }

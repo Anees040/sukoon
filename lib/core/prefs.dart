@@ -105,38 +105,62 @@ class Prefs {
     _bump();
   }
 
+  // ---- auto-miss sweep bookkeeping ----
+
+  /// First day the app may auto-mark a missed prayer (yyyy-MM-dd). Set once, on
+  /// first launch, so a fresh install never invents qaza for days before the
+  /// user had the app.
+  static String? get trackingStart => _p.getString(PrefKeys.trackingStart);
+  static Future<void> setTrackingStart(String dateKey) async {
+    await _p.setString(PrefKeys.trackingStart, dateKey);
+    _bump();
+  }
+
+  /// Last date whose prayer windows have all closed and been swept
+  /// (yyyy-MM-dd). Bounds how far back the sweep has to look, so a user who
+  /// does not open the app for a week still gets those days counted — exactly
+  /// once.
+  static String? get autoMissThrough =>
+      _p.getString(PrefKeys.autoMissThrough);
+  static Future<void> setAutoMissThrough(String dateKey) async {
+    await _p.setString(PrefKeys.autoMissThrough, dateKey);
+    // Deliberately no _bump(): this is internal bookkeeping, not a setting, and
+    // rebuilding every listening screen on a sweep would be wasteful.
+  }
+
   // ---- jamat offset ----
   /// Minutes after adhan to shift auto-silent (per prayer).
-  /// If no user preference is set, applies smart cultural defaults (e.g. snapping
-  /// to the next logical clock half-hour for Zuhr/Isha).
+  ///
+  /// With no user preference set this derives a culturally sensible default:
+  /// Pakistani masjids announce jamat at a round clock time (Zuhr 1:30, Isha
+  /// 8:00/8:30) rather than a fixed gap after adhan, so Zuhr/Isha snap to the
+  /// next half hour and Asr to the next quarter hour. Fajr and Maghrib do use a
+  /// fixed gap. [Defaults.jamatOffset] holds the minimum gap for each prayer —
+  /// it is the single source of truth for these numbers.
   static int jamatOffset(String prayerKey, DateTime adhan) {
     final custom = _p.getInt('${PrefKeys.jamatOffsetPrefix}$prayerKey');
     if (custom != null) return custom;
-    
-    // Smart Defaults (Idea 2)
-    switch (prayerKey) {
-      case PrayerKeys.fajr:
-        return 45; // Commonly 45-50 mins
-      case PrayerKeys.maghrib:
-        return 5;  // Very short gap
-      case PrayerKeys.asr:
-        // Snap to next 15-minute mark, at least 15 mins away
-        // e.g. 15:12 -> +15 = 15:27 -> snaps to 15:30 -> offset 18
-        final target = adhan.add(const Duration(minutes: 15));
-        final rem = target.minute % 15;
-        final snap = rem == 0 ? target : target.add(Duration(minutes: 15 - rem));
-        return snap.difference(adhan).inMinutes;
-      case PrayerKeys.zuhr:
-      case PrayerKeys.isha:
-        // Snap to next 30-minute mark, at least 15 mins away
-        // Zuhr usually 1:30 PM, Isha usually 8:00 or 8:30 PM.
-        final target = adhan.add(const Duration(minutes: 15));
-        final rem = target.minute % 30;
-        final snap = rem == 0 ? target : target.add(Duration(minutes: 30 - rem));
-        return snap.difference(adhan).inMinutes;
-      default:
-        return 15;
+
+    final base = Defaults.jamatOffset[prayerKey] ?? 15;
+
+    /// Next clock mark at least [base] minutes after adhan.
+    int snapTo(int step) {
+      final target = adhan.add(Duration(minutes: base));
+      final rem = target.minute % step;
+      final snap =
+          rem == 0 ? target : target.add(Duration(minutes: step - rem));
+      return snap.difference(adhan).inMinutes;
     }
+
+    return switch (prayerKey) {
+      // Short, fixed gaps — no masjid snaps these to the clock.
+      PrayerKeys.fajr => base,
+      PrayerKeys.maghrib => base,
+      PrayerKeys.asr => snapTo(15),
+      PrayerKeys.zuhr => snapTo(30),
+      PrayerKeys.isha => snapTo(30),
+      _ => base,
+    };
   }
 
   static Future<void> setJamatOffset(String prayerKey, int minutes) async {
@@ -171,6 +195,32 @@ class Prefs {
   static Future<void> setReminderTime(int hour, int minute) async {
     await _p.setInt(PrefKeys.reminderHour, hour);
     await _p.setInt(PrefKeys.reminderMinute, minute);
+    _bump();
+  }
+
+  /// Per-prayer "did you pray X?" nudge, shortly after the jamat window.
+  static bool get logReminderEnabled =>
+      _p.getBool(PrefKeys.logReminderEnabled) ?? true;
+  static Future<void> setLogReminderEnabled(bool v) async {
+    await _p.setBool(PrefKeys.logReminderEnabled, v);
+    _bump();
+  }
+
+  /// Nightly "log today's namaz" nudge.
+  static bool get nightLogEnabled =>
+      _p.getBool(PrefKeys.nightLogEnabled) ?? true;
+  static Future<void> setNightLogEnabled(bool v) async {
+    await _p.setBool(PrefKeys.nightLogEnabled, v);
+    _bump();
+  }
+
+  static int get nightLogHour =>
+      _p.getInt(PrefKeys.nightLogHour) ?? Defaults.nightLogHour;
+  static int get nightLogMinute =>
+      _p.getInt(PrefKeys.nightLogMinute) ?? Defaults.nightLogMinute;
+  static Future<void> setNightLogTime(int hour, int minute) async {
+    await _p.setInt(PrefKeys.nightLogHour, hour);
+    await _p.setInt(PrefKeys.nightLogMinute, minute);
     _bump();
   }
 

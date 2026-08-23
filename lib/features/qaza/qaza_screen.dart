@@ -115,7 +115,6 @@ class _ManualQazaEntryScreenState extends State<ManualQazaEntryScreen> {
         e.key: (int.tryParse(e.value.text) ?? 0).clamp(0, 1000000),
     };
     await QazaRepository.initLedger(counts);
-    await QazaRepository.consumePendingMissed();
     await Prefs.setQazaWizardDone(true);
     if (mounted) Navigator.of(context).pop();
   }

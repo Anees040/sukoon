@@ -7,13 +7,31 @@ class PrayerStatus {
   static const jamaat = 'jamaat';
   static const missed = 'missed';
 
-  /// Check-off tap cycle: none → prayed → jamaat → missed → none.
-  static String? nextInCycle(String? current) => switch (current) {
-        null => prayed,
+  /// Check-off tap cycle.
+  ///
+  /// While the prayer's window is still open the cycle can return to "not
+  /// logged" — nothing is owed yet, so an accidental tap must be clearable:
+  ///   none → prayed → jamaat → missed → none
+  ///
+  /// Once the window has closed the prayer is either done or qaza; there is no
+  /// honest "not logged" state left, and letting the cycle pass through one
+  /// would make a qaza silently vanish from the ledger:
+  ///   missed → prayed → jamaat → missed
+  static String? nextInCycle(String? current, {bool windowOpen = true}) {
+    if (!windowOpen) {
+      return switch (current) {
         prayed => jamaat,
         jamaat => missed,
-        _ => null,
+        _ => prayed, // from missed (or an unexpected null)
       };
+    }
+    return switch (current) {
+      null => prayed,
+      prayed => jamaat,
+      jamaat => missed,
+      _ => null,
+    };
+  }
 
   static bool countsAsDone(String? s) => s == prayed || s == jamaat;
 }
@@ -21,7 +39,8 @@ class PrayerStatus {
 class PrayerLogRepository {
   PrayerLogRepository._();
 
-  /// Upserts a status; null deletes the row.
+  /// Upserts a status; null deletes the row. Always clears the `auto` flag —
+  /// an explicit tap makes the row the user's, not the app's guess.
   static Future<void> setStatus(
       String date, String prayer, String? status) async {
     final db = await AppDb.get();
@@ -31,10 +50,39 @@ class PrayerLogRepository {
     } else {
       await db.insert(
         'prayer_log',
-        {'date': date, 'prayer': prayer, 'status': status},
+        {'date': date, 'prayer': prayer, 'status': status, 'auto': 0},
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
     }
+  }
+
+  /// Writes `missed` for prayers whose window closed with nothing logged.
+  ///
+  /// INSERT OR IGNORE, not REPLACE: the primary key makes it structurally
+  /// impossible for the sweep to overwrite a status the user already set, no
+  /// matter how the caller reads the log or how often the sweep runs.
+  /// Returns the prayers that were actually written.
+  static Future<List<String>> markMissedIfUnlogged(
+      String date, List<String> prayers) async {
+    if (prayers.isEmpty) return const [];
+    final db = await AppDb.get();
+    final written = <String>[];
+    await db.transaction((txn) async {
+      for (final prayer in prayers) {
+        final n = await txn.insert(
+          'prayer_log',
+          {
+            'date': date,
+            'prayer': prayer,
+            'status': PrayerStatus.missed,
+            'auto': 1,
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        if (n != 0) written.add(prayer);
+      }
+    });
+    return written;
   }
 
   /// prayer → status for one day.

@@ -10,3 +10,15 @@ DateTime dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
 
 /// The previous calendar day, normalized.
 DateTime previousDay(DateTime d) => DateTime(d.year, d.month, d.day - 1);
+
+/// Inverse of [dateKey]. Returns null for anything that is not a well-formed
+/// yyyy-MM-dd — a corrupted pref must not throw on launch.
+DateTime? parseDateKey(String? key) {
+  if (key == null || key.length != 10) return null;
+  final year = int.tryParse(key.substring(0, 4));
+  final month = int.tryParse(key.substring(5, 7));
+  final day = int.tryParse(key.substring(8, 10));
+  if (year == null || month == null || day == null) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return DateTime(year, month, day);
+}

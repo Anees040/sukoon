@@ -1,12 +1,15 @@
 import 'package:adhan/adhan.dart';
 
 import 'package:sukoon/constants.dart';
+import 'package:sukoon/prayer/prayer_window.dart';
 
-/// One day's five prayer times (local time).
+/// One day's five prayer times (local time), plus sunrise — which is not a
+/// prayer but *is* the end of Fajr's window, so the tracker needs it.
 class DayTimes {
   const DayTimes({
     required this.day,
     required this.fajr,
+    required this.sunrise,
     required this.zuhr,
     required this.asr,
     required this.maghrib,
@@ -15,11 +18,14 @@ class DayTimes {
 
   final DateTime day;
   final DateTime fajr;
+  final DateTime sunrise;
   final DateTime zuhr;
   final DateTime asr;
   final DateTime maghrib;
   final DateTime isha;
 
+  /// Only the five prayers — callers iterate `toMap().keys` as "the prayers we
+  /// schedule/track", so sunrise must NOT leak in here.
   Map<String, DateTime> toMap() => {
         PrayerKeys.fajr: fajr,
         PrayerKeys.zuhr: zuhr,
@@ -70,12 +76,28 @@ class PrayerService {
     return DayTimes(
       day: DateTime(day.year, day.month, day.day),
       fajr: t.fajr,
+      sunrise: t.sunrise,
       zuhr: t.dhuhr,
       asr: t.asr,
       maghrib: t.maghrib,
       isha: t.isha,
     );
   }
+
+  /// Window-end map for [today], given [tomorrow] (Isha runs to next Fajr).
+  /// Kept here so callers never have to remember the Fajr→sunrise rule.
+  static Map<String, DateTime> windowEndsFor(
+    DayTimes today,
+    DayTimes tomorrow,
+  ) =>
+      prayerWindowEnds(
+        sunrise: today.sunrise,
+        zuhr: today.zuhr,
+        asr: today.asr,
+        maghrib: today.maghrib,
+        isha: today.isha,
+        nextFajr: tomorrow.fajr,
+      );
 
   /// The next upcoming prayer relative to [now] (crosses midnight to
   /// tomorrow's Fajr when needed).

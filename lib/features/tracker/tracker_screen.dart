@@ -5,13 +5,14 @@ import 'package:sukoon/constants.dart';
 import 'package:sukoon/core/dates.dart';
 import 'package:sukoon/core/l10n_ext.dart';
 import 'package:sukoon/core/prefs.dart';
+import 'package:sukoon/data/auto_miss_service.dart';
 import 'package:sukoon/data/prayer_log_repository.dart';
-import 'package:sukoon/data/qaza_repository.dart';
 import 'package:sukoon/features/common/widgets.dart';
 import 'package:sukoon/features/tracker/heatmap.dart';
 import 'package:sukoon/features/tracker/streak.dart';
 import 'package:sukoon/l10n/gen/app_localizations.dart';
 import 'package:sukoon/prayer/prayer_service.dart';
+import 'package:sukoon/prayer/prayer_window.dart';
 import 'package:sukoon/theme.dart';
 
 class TrackerScreen extends StatefulWidget {
@@ -21,7 +22,8 @@ class TrackerScreen extends StatefulWidget {
   State<TrackerScreen> createState() => _TrackerScreenState();
 }
 
-class _TrackerScreenState extends State<TrackerScreen> {
+class _TrackerScreenState extends State<TrackerScreen>
+    with WidgetsBindingObserver {
   DateTime _selected = DateTime.now();
   DateTime _visibleMonth = DateTime.now(); // month shown in heatmap
 
@@ -32,18 +34,40 @@ class _TrackerScreenState extends State<TrackerScreen> {
   bool _loading = true;
   String? _error;
 
-  /// Prayers we already auto-missed this session (avoids duplicate DB writes
-  /// every time _reload() is called). Keyed as "date:prayer".
-  final Set<String> _autoMissedKeys = {};
-
   @override
   void initState() {
     super.initState();
-    _reload();
+    WidgetsBinding.instance.addObserver(this);
+    _sweepThenReload();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The tab lives inside an IndexedStack, so it is never rebuilt from
+    // scratch. Windows close while the app is backgrounded — re-sweep so what
+    // is on screen is not a stale snapshot from hours ago.
+    if (state == AppLifecycleState.resumed && mounted) _sweepThenReload();
   }
 
   String get _monthPrefix =>
       '${_visibleMonth.year.toString().padLeft(4, '0')}-${_visibleMonth.month.toString().padLeft(2, '0')}';
+
+  /// Catch up on lapsed prayers before painting, so what the user sees already
+  /// matches the ledger. The sweep is idempotent — AppShell runs it too.
+  Future<void> _sweepThenReload() async {
+    try {
+      await AutoMissService.run();
+    } catch (e, st) {
+      debugPrint('Auto-miss sweep failed: $e\n$st');
+    }
+    await _reload();
+  }
 
   Future<void> _reload() async {
     try {
@@ -64,8 +88,6 @@ class _TrackerScreenState extends State<TrackerScreen> {
         _loading = false;
         _error = null;
       });
-      // After data loads, auto-detect unmarked prayers as missed.
-      await _autoDetectMissed();
     } catch (e, st) {
       // A DB error must never leave the screen spinning forever. Surface it
       // so it can be diagnosed (e.g. a stale schema needing app-data clear).
@@ -78,88 +100,43 @@ class _TrackerScreenState extends State<TrackerScreen> {
     }
   }
 
-  /// Check today's and yesterday's prayers: if a prayer's time has passed
-  /// and it is still unmarked (null status), auto-add it to the qaza ledger.
-  /// When Isha is auto-missed, Witr is also auto-missed (if enabled).
-  /// The entry stays until the user manually marks it prayed/jamaat.
-  Future<void> _autoDetectMissed() async {
-    final now = DateTime.now();
-    final today = dateOnly(now);
-    // Check today and yesterday (to catch last night's Isha/Witr).
-    for (final day in [today, previousDay(today)]) {
-      final key = dateKey(day);
-      // Skip period days — prayers are excused.
-      if (_monthPeriods.contains(key)) continue;
-
-      final dayTimes = PrayerService.forDay(
-        day: day,
-        lat: Prefs.lat,
-        lng: Prefs.lng,
-        method: Prefs.method,
-        madhab: Prefs.madhab,
-      ).toMap();
-
-      final dayLog = _monthLogs[key] ?? {};
-
-      for (final prayer in PrayerKeys.five) {
-        final prayerTime = dayTimes[prayer]!;
-        // Only consider prayers whose time has already passed.
-        if (!prayerTime.isBefore(now)) continue;
-        // Only auto-miss if the user hasn't marked it at all (null).
-        if (dayLog[prayer] != null) continue;
-        final autoKey = '$key:$prayer';
-        if (_autoMissedKeys.contains(autoKey)) continue;
-
-        _autoMissedKeys.add(autoKey);
-        await QazaRepository.addMissed(key, prayer);
-
-        // Isha missed → Witr also missed (Hanafi default).
-        if (prayer == PrayerKeys.isha && Prefs.witrEnabled) {
-          final witrKey = '$key:${PrayerKeys.witr}';
-          if (!_autoMissedKeys.contains(witrKey) &&
-              dayLog[PrayerKeys.witr] == null) {
-            _autoMissedKeys.add(witrKey);
-            await QazaRepository.addMissed(key, PrayerKeys.witr);
-          }
-        }
-      }
-    }
+  /// Window-end map for [day] — needs the following day too, because Isha runs
+  /// until the next Fajr.
+  Map<String, DateTime> _windowEnds(DateTime day) {
+    DayTimes at(DateTime d) => PrayerService.forDay(
+          day: d,
+          lat: Prefs.lat,
+          lng: Prefs.lng,
+          method: Prefs.method,
+          madhab: Prefs.madhab,
+        );
+    return PrayerService.windowEndsFor(
+      at(day),
+      at(DateTime(day.year, day.month, day.day + 1)),
+    );
   }
 
-  Future<void> _cycle(String prayer) async {
+  Future<void> _cycle(String prayer, DateTime prayerTime) async {
     final l10n = AppLocalizations.of(context);
     final key = dateKey(_selected);
     final current = _monthLogs[key]?[prayer];
-    final next = PrayerStatus.nextInCycle(current);
+
+    // While the window is open an accidental tap can be cleared; once it has
+    // closed the prayer is either done or qaza, and the cycle stays inside
+    // missed → prayed → jamat so nothing can silently leave the ledger.
+    final open = windowOpen(
+      prayer: prayer,
+      start: prayerTime,
+      windowEnds: _windowEnds(_selected),
+      now: DateTime.now(),
+    );
+    final next = PrayerStatus.nextInCycle(current, windowOpen: open);
 
     HapticFeedback.selectionClick();
     await PrayerLogRepository.setStatus(key, prayer, next);
-
-    // Keep the qaza ledger in sync with prayer marks.
-    if (next == PrayerStatus.missed) {
-      // Explicitly marked missed — add to qaza.
-      await QazaRepository.addMissed(key, prayer);
-      // Isha missed → Witr also missed.
-      if (prayer == PrayerKeys.isha && Prefs.witrEnabled) {
-        await QazaRepository.addMissed(key, PrayerKeys.witr);
-      }
-    } else if (current == PrayerStatus.missed) {
-      // Was missed, now changed away from missed — remove from qaza.
-      await QazaRepository.removeMissed(key, prayer);
-      if (prayer == PrayerKeys.isha && Prefs.witrEnabled) {
-        await QazaRepository.removeMissed(key, PrayerKeys.witr);
-      }
-    } else if (current == null &&
-        (next == PrayerStatus.prayed || next == PrayerStatus.jamaat)) {
-      // Was unmarked (possibly auto-missed) → now prayed/jamaat.
-      // Remove the auto-missed entry.
-      await QazaRepository.removeMissed(key, prayer);
-      _autoMissedKeys.remove('$key:$prayer');
-      if (prayer == PrayerKeys.isha && Prefs.witrEnabled) {
-        await QazaRepository.removeMissed(key, PrayerKeys.witr);
-        _autoMissedKeys.remove('$key:${PrayerKeys.witr}');
-      }
-    }
+    // One call, whatever the transition was: the ledger is re-derived from the
+    // day's log rather than nudged up and down.
+    await AutoMissService.reconcileDay(key);
     await _reload();
 
     if (next == PrayerStatus.missed && mounted) {
@@ -171,10 +148,7 @@ class _TrackerScreenState extends State<TrackerScreen> {
             label: l10n.undo,
             onPressed: () async {
               await PrayerLogRepository.setStatus(key, prayer, current);
-              await QazaRepository.removeMissed(key, prayer);
-              if (prayer == PrayerKeys.isha && Prefs.witrEnabled) {
-                await QazaRepository.removeMissed(key, PrayerKeys.witr);
-              }
+              await AutoMissService.reconcileDay(key);
               await _reload();
             },
           ),
@@ -186,6 +160,9 @@ class _TrackerScreenState extends State<TrackerScreen> {
     final key = dateKey(_selected);
     final on = _monthPeriods.contains(key);
     await PrayerLogRepository.setPeriodDay(key, !on);
+    // An excused day owes nothing; un-excusing it puts back exactly what the
+    // log says. Both directions go through the same reconciliation.
+    await AutoMissService.reconcileDay(key);
     await _reload();
   }
 
@@ -216,6 +193,7 @@ class _TrackerScreenState extends State<TrackerScreen> {
     }
 
     final today = dateOnly(DateTime.now());
+    final now = DateTime.now();
     final selKey = dateKey(_selected);
     final isPeriodDay = _monthPeriods.contains(selKey);
 
@@ -339,9 +317,10 @@ class _TrackerScreenState extends State<TrackerScreen> {
                       prayer: prayer,
                       time: dayTimes[prayer]!,
                       status: _monthLogs[selKey]?[prayer],
-                      locked: dateKey(_selected) == dateKey(today) &&
-                          dayTimes[prayer]!.isAfter(DateTime.now()),
-                      onTap: () => _cycle(prayer),
+                      // Nothing to log before the adhan — on any date, so a
+                      // future day in the heatmap is read-only too.
+                      locked: dayTimes[prayer]!.isAfter(now),
+                      onTap: () => _cycle(prayer, dayTimes[prayer]!),
                     ),
                 ],
               ],

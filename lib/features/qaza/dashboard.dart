@@ -141,11 +141,15 @@ class _QazaDashboardState extends State<QazaDashboard> {
           child: Center(child: CircularProgressIndicator()));
     }
 
-    final totalInitial =
-        _state.fold(0, (a, s) => a + s.initialOwed);
+    // owed = wizard estimate + every prayer the tracker recorded as missed.
+    final totalOwed = _state.fold(0, (a, s) => a + s.owed);
     final totalRepaid = _state.fold(0, (a, s) => a + s.repaid);
-    final totalRemaining = totalInitial - totalRepaid;
-    final pct = totalInitial == 0 ? 1.0 : totalRepaid / totalInitial;
+    // Correcting a missed prayer to "prayed" removes it from the ledger, so
+    // repaid can briefly exceed owed. Clamp instead of showing a negative.
+    final totalRemaining = _state.fold(0, (a, s) => a + s.remaining);
+    final pct = totalOwed == 0
+        ? 1.0
+        : (totalRepaid / totalOwed).clamp(0.0, 1.0);
     final todayTotal =
         _todayByPrayer.values.fold(0, (a, b) => a + b);
 
@@ -192,7 +196,7 @@ class _QazaDashboardState extends State<QazaDashboard> {
                           CountUpText(totalRemaining,
                               style: t.headlineLarge?.copyWith(
                                   fontWeight: FontWeight.w700)),
-                          Text(l10n.qazaOf(totalInitial),
+                          Text(l10n.qazaOf(totalOwed),
                               style: t.labelSmall?.copyWith(
                                   color: SukoonColors.textSecondary)),
                         ],
