@@ -276,6 +276,73 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Row(
                   children: [
                     Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(l10n.settingsLogReminder, style: t.bodyLarge),
+                          const SizedBox(height: 2),
+                          Text(l10n.settingsLogReminderHint,
+                              style: t.bodySmall?.copyWith(
+                                  color: SukoonColors.textFaint)),
+                        ],
+                      ),
+                    ),
+                    Switch(
+                      value: Prefs.logReminderEnabled,
+                      onChanged: (v) async {
+                        await Prefs.setLogReminderEnabled(v);
+                        await _sync();
+                      },
+                    ),
+                  ],
+                ),
+                const Divider(height: 20, color: SukoonColors.stroke),
+                Row(
+                  children: [
+                    Expanded(
+                        child:
+                            Text(l10n.settingsNightLog, style: t.bodyLarge)),
+                    Switch(
+                      value: Prefs.nightLogEnabled,
+                      onChanged: (v) async {
+                        await Prefs.setNightLogEnabled(v);
+                        await _sync();
+                      },
+                    ),
+                  ],
+                ),
+                if (Prefs.nightLogEnabled)
+                  Row(
+                    children: [
+                      Expanded(
+                          child: Text(l10n.settingsReminderTime,
+                              style: t.bodyMedium?.copyWith(
+                                  color: SukoonColors.textSecondary))),
+                      TextButton(
+                        onPressed: () async {
+                          final picked = await showTimePicker(
+                            context: context,
+                            initialTime: TimeOfDay(
+                                hour: Prefs.nightLogHour,
+                                minute: Prefs.nightLogMinute),
+                          );
+                          if (picked != null) {
+                            await Prefs.setNightLogTime(
+                                picked.hour, picked.minute);
+                            await _sync();
+                          }
+                        },
+                        child: Text(formatTime(
+                            l10n.localeName,
+                            DateTime(2000, 1, 1, Prefs.nightLogHour,
+                                Prefs.nightLogMinute))),
+                      ),
+                    ],
+                  ),
+                const Divider(height: 20, color: SukoonColors.stroke),
+                Row(
+                  children: [
+                    Expanded(
                         child: Text(l10n.settingsQazaReminder,
                             style: t.bodyLarge)),
                     Switch(

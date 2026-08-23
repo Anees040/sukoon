@@ -26,9 +26,24 @@ import androidx.core.app.NotificationManagerCompat
 object DndController {
     const val CHANNEL_SILENCE = "silence_status"
     const val CHANNEL_REMINDERS = "reminders"
+
+    /**
+     * Separate channel for the "did you pray X?" cards so a user who finds them
+     * too chatty can mute exactly those from system settings without losing the
+     * silence status card or the nightly reminder.
+     */
+    const val CHANNEL_LOG = "log_prayers"
+
     const val NOTIF_ID_SILENCE = 1001
     const val NOTIF_ID_REMINDER = 1002
     const val NOTIF_ID_PRE_AZAN = 1003
+    const val NOTIF_ID_NIGHT_LOG = 1004
+
+    /** Per-prayer log cards: 1100 + index in [FIVE], so each stands alone. */
+    const val NOTIF_ID_LOG_BASE = 1100
+
+    /** Must match PrayerKeys.five in lib/constants.dart, in order. */
+    val FIVE = listOf("fajr", "zuhr", "asr", "maghrib", "isha")
 
     const val ACTION_END_NOW = "com.anees.sukoon.END_NOW"
 
@@ -135,6 +150,13 @@ object DndController {
                 NotificationManager.IMPORTANCE_DEFAULT,
             )
         )
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_LOG,
+                "Namaz log reminders",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            )
+        )
     }
 
     private fun notifySafe(ctx: Context, id: Int, n: android.app.Notification) {
@@ -226,5 +248,91 @@ object DndController {
             .setContentIntent(openPi)
             .build()
         notifySafe(ctx, id, n)
+    }
+
+    /**
+     * "Did you pray Asr?" with two one-tap answers.
+     *
+     * There is deliberately no "Missed" button. Auto-miss already handles the
+     * negative case — if nothing is tapped, the prayer lapses into a miss on its
+     * own — so a button whose only job is to say "no, I didn't pray" would put a
+     * shaming choice on the lock screen for nothing.
+     *
+     * [date] rides along in the extras so a tap two days later still writes the
+     * right tracker row, and there is no timeout: a card answered late is still
+     * answered correctly.
+     */
+    fun showLogNotification(
+        ctx: Context,
+        prayer: String,
+        date: String,
+        title: String,
+        body: String,
+        prayedLabel: String,
+        jamaatLabel: String,
+        savedLabel: String,
+    ) {
+        val idx = FIVE.indexOf(prayer)
+        if (idx < 0) return
+        ensureChannels(ctx)
+
+        // Codes are namespaced per prayer so two open cards never share (and
+        // therefore never overwrite) each other's extras.
+        val base = 3200 + idx * 4
+        val quickPi = { code: Int, status: String ->
+            PendingIntent.getBroadcast(
+                ctx,
+                code,
+                Intent(ctx, QuickLogReceiver::class.java)
+                    .putExtra("prayer", prayer)
+                    .putExtra("date", date)
+                    .putExtra("status", status)
+                    .putExtra("title", title)
+                    .putExtra("savedLabel", savedLabel),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+        val openPi = PendingIntent.getActivity(
+            ctx,
+            base + 2,
+            Intent(ctx, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val n = NotificationCompat.Builder(ctx, CHANNEL_LOG)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .addAction(0, prayedLabel, quickPi(base, "prayed"))
+            .addAction(0, jamaatLabel, quickPi(base + 1, "jamaat"))
+            .build()
+        notifySafe(ctx, NOTIF_ID_LOG_BASE + idx, n)
+    }
+
+    /** Nightly "log today's namaz" nudge — opens the app, no quick actions. */
+    fun showNightLogNotification(ctx: Context, title: String, body: String) {
+        showReminderNotification(ctx, title, body, NOTIF_ID_NIGHT_LOG)
+    }
+
+    /**
+     * Replaces a log card with a "Saved ✓" line instead of dismissing it, so the
+     * tap visibly did something. [NotificationCompat.setOnlyAlertOnce] keeps this
+     * silent — the same id has already alerted once.
+     */
+    fun confirmLog(ctx: Context, prayer: String, title: String, savedLabel: String) {
+        val idx = FIVE.indexOf(prayer)
+        if (idx < 0) return
+        ensureChannels(ctx)
+        val n = NotificationCompat.Builder(ctx, CHANNEL_LOG)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(savedLabel)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(8_000L)
+            .build()
+        notifySafe(ctx, NOTIF_ID_LOG_BASE + idx, n)
     }
 }

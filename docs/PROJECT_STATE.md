@@ -36,7 +36,7 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
 | V-6 release | icons, splash, keystore, aab, size | ⬜ pending |
 | **Review-fix A** | qaza double-increment + auto-miss | ✅ done (2026-08-24) · analyze 0 issues, 114 tests pass |
 | Review-fix B | stuck-silent: restore alarms never armed | ✅ done (2026-08-24) · analyze 0 issues, 121 tests pass |
-| Review-fix C | real phone notifications + 30-day smart schedule | ⬜ pending |
+| Review-fix C | real phone notifications + 30-day smart schedule | ✅ done (2026-08-24) · analyze 0 issues, 140 tests pass |
 | Review-fix D | professional compass (native rotation vector) | ⬜ pending |
 | Review-fix E | polish sweep + final green gate | ⬜ pending |
 
@@ -397,4 +397,188 @@ did not change.
 
 Flat: +1 KB of Kotlin, +2 KB of Dart. The res/font situation from Review-fix A
 is unchanged and still V-6's job.
+
+### Review-fix C · 2026-08-24 — notifications that actually reach the phone, and a schedule that stays right for a month
+
+**Reported (two asks, one system):** "implement in phone notification so that
+user don't miss to enter the namaz he prayed or not for every prayer, and in
+night to enter the namaz … I need proper notifications that show in mobile
+notifications." And: "namaz time changes with time but I have fixed time for
+silent, so research how to make this smart so for every city in Pakistan it gets
+silent accurately."
+
+**Why these are one wave.** Both are the same defect seen from two angles: the
+native side only ever knew about **7 days** of prayer times, and only ever armed
+alarms for windows inside that payload. So (a) there was nowhere for a per-prayer
+tracker nudge to live, and (b) a phone left untouched for a week silently stopped
+silencing — and even inside the week, the times came from one snapshot, so a city
+whose Fajr drifts a minute a day was silenced progressively earlier.
+
+**Root causes**
+
+1. **No log nudges existed at all.** The only notifications were the silence
+   status card, the pre-azan card and the nightly *qaza* reminder. Nothing ever
+   asked "did you pray Asr?", so a user who forgot to open the app got a miss
+   auto-recorded (correctly, per Review-fix A) with no chance to correct it until
+   they happened to look.
+2. **A 7-day payload with no way to extend itself.** `ScheduleSync.push` built
+   7 days; the native side armed every instant it found. Nothing re-derived the
+   window in the background, so the last alarm in the payload was the last alarm,
+   full stop. Prayer times move ~1 min/day, so by day 7 the stored times were
+   already several minutes off the true local time for that city.
+3. **`armFromPayload` returned early when `masterEnabled` was false.** Auto-silent
+   is one feature of several — this quietly killed the nightly qaza reminder for
+   every user who turned silencing off. Pre-existing, found while splitting the
+   function.
+4. **The nightly qaza reminder used `setInexactRepeating`.** Repeating alarms are
+   not `allowWhileIdle`, so in Doze a 21:00 reminder can surface at 02:00. A
+   reminder that arrives while you are asleep is not a reminder.
+5. **Master-off left a stale payload.** Dart does `setMasterEnabled(false)` →
+   `cancelAll()` → `push()`. If the process died between the last two, the stored
+   payload still said `masterEnabled: true`, and any later re-arm — reboot, app
+   update, the new nightly roll — would silence the phone *after* the user had
+   switched the feature off.
+
+**Fix — a 30-day store, a 48-hour arm window, and a nightly alarm that walks the
+one forward into the other.**
+
+The design constraint is that Dart never schedules anything (CLAUDE.md) and
+receivers have no Flutter engine, so the native side cannot compute prayer times.
+The resolution is to make the *store* long and the *armed set* short:
+
+- `ScheduleSync.push` now builds `Defaults.scheduleHorizonDays` (30) days and
+  writes them to native prefs — ~150 silence instants + ~150 nudges ≈ 45 KB.
+- `PrayerAlarmScheduler.armFromPayload` arms only what falls inside
+  `armHorizonHours` (48) — about 10 of each, well under `MAX_INSTANTS`.
+- A new `RC_ROLL` alarm at **00:05** (`ScheduleRollReceiver`) calls `scheduleAll`,
+  which re-arms the next 48 h from the store **and re-arms itself**. The horizon
+  is 2× the roll period on purpose: one missed roll (a hard Doze night, a force
+  stop) is survivable, because tomorrow's roll still finds live alarms ahead of
+  it. Three other paths also re-arm everything — every app open, boot /
+  `MY_PACKAGE_REPLACED`, and any clock/timezone change.
+
+That is what makes it "smart per city": the times come from `adhan` for the
+user's actual coordinates, refreshed whenever the app is opened, and the native
+side is a dumb 48-hour executor that can never invent a time of its own.
+
+**Notifications**
+
+- **Per-prayer nudge**, `Defaults.logReminderDelayMinutes` (10) after the silence
+  window closes — i.e. after jamat, not at azan. Own channel (`CHANNEL_LOG`) so a
+  user who finds them chatty can mute exactly these from system settings without
+  losing the silence card or the nightly reminder. Two actions, **Prayed** and
+  **Jama'at**. There is deliberately **no "Missed" button**: auto-miss already
+  covers the negative case, so a button whose only job is to say "no, I didn't
+  pray" would put a shaming choice on the lock screen for nothing
+  (docs/skills/fiqh_copy_rules.md — gentle, never shaming).
+- **Nightly tracker card** at a user-set time (21:45 default), separate from the
+  existing qaza reminder: one is "log today", the other is "chip away at the
+  backlog".
+- Tapping an action writes nothing to sqflite — the receiver has no engine. It
+  appends to a bounded 60-entry queue in native prefs and replaces the card
+  in place with "Saved ✓" (`setOnlyAlertOnce`, so the confirmation is silent).
+  Dart drains the queue on next open.
+
+**Ordering matters more than the queue does.** A tap must reach the tracker
+*before* the auto-miss sweep decides what lapsed unlogged — otherwise the prayer
+lands as a miss, adds a qaza, and the tap only undoes it on the pass after that.
+So the drain lives at the top of `AutoMissService._run()` rather than in a
+screen: every caller (launch, resume, tracker tab) inherits the guarantee, and
+`_inFlight` coalescing means concurrent callers share one drain. Same structural
+approach as Review-fix A — not something each call site has to remember.
+
+**Files**
+
+- lib/prayer/schedule_payload.dart: payload **v1 → v2**. New `ScheduleDay`
+  (date + times) so a nudge can carry the *tracker* date rather than deriving it
+  from its fire time — an Isha nudge that slides past midnight must still write
+  yesterday's row. New `LogReminder`, `buildLogReminders` (deliberately **not**
+  gated on `isEnabled`/`masterEnabled`), `armHorizonHours`, `logs`, `logReminder`
+  and `nightLog` blocks. The four shared nudge strings are hoisted into
+  `strings` instead of repeated per entry — asserted by a test, because 30 days
+  of duplicated labels is what would blow the payload up.
+- lib/native/schedule_sync.dart: 30-day horizon; builds the nudges; passes the
+  new strings.
+- lib/data/pending_log.dart + pending_log_service.dart (new): parse and apply the
+  queue. `parsePendingLogs` validates the date shape, restricts the prayer to
+  `PrayerKeys.five` and accepts only `prayed`/`jamaat` — `missed` is explicitly
+  rejected, since the card cannot produce it. `drain()` returns the touched dates
+  so `AutoMissService` re-derives the ledger for exactly those days (it returns
+  dates rather than importing `AutoMissService`, which would be a cycle).
+- lib/data/auto_miss_service.dart: drain-then-reconcile at the top of `_run()`;
+  returns `changed || drained` so a caller that only applied taps still learns to
+  reload.
+- lib/features/settings/settings_screen.dart: two switches + the night-log time
+  picker, in the existing reminders card, ordered chronologically (before prayer →
+  after prayer → nightly → qaza). No new widgets, no theme literals.
+- lib/features/home/home_screen.dart: master-off now re-pushes the payload after
+  `cancelAll()`, so the nudges that survive master-off stay armed.
+- android/…/PrayerAlarmScheduler.kt: `armFromPayload` split into
+  `armSilenceWindows` (the only master-gated one) + `armLogReminders` +
+  `armNightLog` + `armQazaReminder`; new `armDailyRoll`, `inexact`
+  (`setAndAllowWhileIdle` — Doze-proof but not exact, right for nudges, and no
+  exact-alarm quota), `nextDailyAt`, `horizonEnd`, `JSONObject?.str`,
+  `setPayloadMasterEnabled`. `cancelAllAndRestore` now writes
+  `masterEnabled: false` into the stored payload so no later re-arm can
+  resurrect it (fault 5).
+- android/…/DndController.kt: `CHANNEL_LOG`, `showLogNotification`,
+  `showNightLogNotification`, `confirmLog`.
+- android/…/Receivers.kt: `LogReminderReceiver`, `QuickLogReceiver`,
+  `ScheduleRollReceiver`. android/…/NativeState.kt: the pending-logs queue.
+  android/…/MainActivity.kt: `drainPendingLogs`. AndroidManifest: three
+  `exported="false"` receivers.
+- l10n: 8 new keys in **both** app_en.arb and app_ur.arb
+  (`notifLogTitle`, `notifLogBody`, `notifLogSaved`, `notifNightLogTitle`,
+  `notifNightLogBody`, `settingsLogReminder`, `settingsLogReminderHint`,
+  `settingsNightLog`), Urdu flagged `TODO-URDU-REVIEW` in the EN `@description`
+  where the phrasing needs a native check.
+
+**Tests: 121 → 140.** `flutter analyze`: 0 issues. Kotlin compiles (verified by
+the release AAB build).
+- test/schedule_payload_test.dart: updated for v2, **not weakened** — all four
+  original `buildInstants` assertions kept verbatim, plus a new
+  `buildLogReminders` group (fire time = start + silence + delay; the date comes
+  from the schedule not the fire time; past nudges dropped and sorted; all five
+  prayers present regardless of the silence toggles; a longer window pushes the
+  nudge later) and five `buildSchedulePayload` tests (`version == 2`,
+  `armHorizonHours`, the shared-strings hoist, the `nightLog` block, nudges
+  surviving `masterEnabled: false`, and the two switches being independent).
+- test/pending_log_test.dart (new, pure): 9 tests — malformed JSON never throws,
+  a bad date does not lose its good neighbours, `witr` and unknown keys rejected,
+  `missed` rejected, non-object entries skipped, last tap wins per (date, prayer),
+  same prayer on different days kept apart.
+
+The alarm/DND/notification behaviour itself has no seam a unit test can reach —
+that is the design (no Flutter engine in the receivers) — so it is covered by the
+phone script rather than by tests.
+
+**Deliberate deviations, recorded because they are not obvious from the code:**
+1. Payload version bumped to 2. The native side treats a v1 payload as "no
+   nudge blocks present" and simply arms nothing extra, so an old stored payload
+   degrades to Review-fix B behaviour instead of crashing.
+2. 30-day store + 48-hour arm window + a nightly roll, rather than one long
+   armed set. AlarmManager slots are a shared system resource and exact-alarm
+   quota is real; 150 armed alarms would be antisocial and would still go stale.
+3. `armFromPayload` is no longer master-gated as a whole. This changes behaviour
+   for existing users: turning auto-silent off used to stop the nightly qaza
+   reminder too. That was a bug, but it is a visible change.
+4. Nightly reminders moved from `setInexactRepeating` to a one-shot
+   `setAndAllowWhileIdle` re-armed by three independent paths. Slightly more
+   moving parts in exchange for a reminder that cannot drift into the night.
+
+**Size after Review-fix C.** Same arm64-only command:
+
+| Slice | Review-fix B | Review-fix C | Δ |
+|---|---|---|---|
+| **app-release.aab total** | **18.96 MB** | **18.97 MB** | **+0.01 MB** |
+| ├ base/lib (native, arm64) | 8 MB | 8 MB | — |
+| ├ base/dex | 556 KB | 557 KB | +1 KB |
+| ├ base/assets | 676 KB | 676 KB | — |
+| ├ base/res | 3 MB | 3 MB | — |
+| └ package:sukoon (our Dart) | 271 KB | 283 KB | **+12 KB** |
+
++1 KB of Kotlin, +12 KB of Dart, no new packages and no new assets — the extra
+Dart is the payload builders, the pending-log parser and 16 l10n strings. Still
+~6 MB under the 25 MB cap.
+
 

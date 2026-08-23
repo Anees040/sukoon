@@ -75,6 +75,18 @@
   "notifReminderTitle": "Qaza reminder \ud83c\udf19",
   "notifReminderBody": "A few minutes tonight will bring you closer.",
 
+  "notifLogTitle": "Did you pray {prayer}?",
+  "@notifLogTitle": {
+    "description": "Per-prayer log nudge, a few minutes after the jamat window closes.",
+    "placeholders": {
+      "prayer": { "type": "String" }
+    }
+  },
+  "notifLogBody": "Tap to log it \u2014 it takes a second.",
+  "notifLogSaved": "Saved \u2713",
+  "notifNightLogTitle": "Today's namaz \ud83c\udf19",
+  "notifNightLogBody": "Open Sukoon to log what you prayed today.",
+
   "primerTitle": "Assalamu alaikum \ud83d\udc4b",
   "primerBody": "Sukoon silences your phone at every prayer time, automatically. It needs three permissions to work reliably.",
   "primerDndTitle": "Do Not Disturb access",
@@ -127,6 +139,15 @@
   "preAzanOff": "Off",
   "settingsQazaReminder": "Nightly qaza reminder",
   "settingsReminderTime": "Reminder time",
+  "settingsLogReminder": "Ask after each namaz",
+  "@settingsLogReminder": {
+    "description": "Switch for the per-prayer log nudge. TODO-URDU-REVIEW: confirm 'ہر نماز کے بعد پوچھیں' reads naturally as a settings label."
+  },
+  "settingsLogReminderHint": "A quiet nudge a few minutes after each jamat, so nothing slips.",
+  "@settingsLogReminderHint": {
+    "description": "TODO-URDU-REVIEW: long hint sentence — check flow and comma usage."
+  },
+  "settingsNightLog": "Nightly log reminder",
   "settingsWitr": "Include Witr in qaza",
   "settingsWitrHint": "Applies when you run the calculator again",
   "settingsMinutesPerQaza": "Minutes per qaza prayer",

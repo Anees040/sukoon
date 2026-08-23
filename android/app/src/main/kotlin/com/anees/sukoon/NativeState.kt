@@ -19,9 +19,16 @@ object NativeState {
     private const val KEY_SESSION_ACTIVE = "session_active"
     private const val KEY_SESSION_END = "session_end"
     private const val KEY_PENDING_OFFSETS = "pending_offsets"
+    private const val KEY_PENDING_LOGS = "pending_logs"
 
     /** A tap-driven queue can never legitimately get long. */
     private const val MAX_PENDING_OFFSETS = 40
+
+    /**
+     * Five prayers a day, and the app is normally opened long before this fills.
+     * Ten days of never opening it is the realistic worst case.
+     */
+    private const val MAX_PENDING_LOGS = 60
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -86,5 +93,43 @@ object NativeState {
 
     fun clearPendingOffsets(ctx: Context) {
         prefs(ctx).edit().remove(KEY_PENDING_OFFSETS).apply()
+    }
+
+    // ---- pending prayer logs ----
+
+    /**
+     * "Prayed"/"Jama'at" taps made on a log-reminder notification, waiting for
+     * Dart to write them into the tracker.
+     *
+     * Same reason as the offsets above, plus a harder one: the tracker lives in
+     * sqflite, and a broadcast receiver has no Flutter engine to reach it
+     * through. So the tap is parked here and applied on the next open — before
+     * the auto-miss sweep runs, so a prayer the user logged from their lock
+     * screen is never counted as qaza.
+     *
+     * Shape: `[{"date":"2026-08-24","prayer":"asr","status":"jamaat"}, ...]`
+     */
+    fun pendingLogs(ctx: Context): String =
+        prefs(ctx).getString(KEY_PENDING_LOGS, "[]") ?: "[]"
+
+    fun appendPendingLog(ctx: Context, date: String, prayer: String, status: String) {
+        if (date.isEmpty() || prayer.isEmpty() || status.isEmpty()) return
+        val arr = try {
+            JSONArray(pendingLogs(ctx))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        if (arr.length() >= MAX_PENDING_LOGS) return
+        arr.put(
+            JSONObject()
+                .put("date", date)
+                .put("prayer", prayer)
+                .put("status", status)
+        )
+        prefs(ctx).edit().putString(KEY_PENDING_LOGS, arr.toString()).apply()
+    }
+
+    fun clearPendingLogs(ctx: Context) {
+        prefs(ctx).edit().remove(KEY_PENDING_LOGS).apply()
     }
 }

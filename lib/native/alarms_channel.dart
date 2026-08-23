@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 
 import 'package:sukoon/constants.dart';
+import 'package:sukoon/data/pending_log.dart';
 
 /// Dart wrapper for MethodChannel "sukoon/alarms".
 /// Never throws to the UI — failures degrade to safe defaults.
@@ -85,6 +86,21 @@ class AlarmsChannel {
       return out;
     } catch (_) {
       return const {};
+    }
+  }
+
+  /// Quick "Prayed"/"Jama'at" taps made on a log-reminder notification while the
+  /// app was closed.
+  ///
+  /// Drains the native queue — the receiver has no Flutter engine and therefore
+  /// no sqflite, so it can only park the tap and let Dart write the row. See
+  /// lib/data/pending_log.dart for the shape and the validation.
+  static Future<List<PendingLog>> drainPendingLogs() async {
+    try {
+      return parsePendingLogs(
+          await _ch.invokeMethod<String>('drainPendingLogs'));
+    } catch (_) {
+      return const [];
     }
   }
 }

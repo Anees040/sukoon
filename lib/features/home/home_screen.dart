@@ -288,7 +288,12 @@ class _HomeScreenState extends State<HomeScreen>
                     if (v) {
                       await _sync();
                     } else {
+                      // cancelAll() clears every alarm and restores the ringer;
+                      // _sync() then re-pushes a masterEnabled:false payload so
+                      // the tracker nudges and the nightly qaza reminder — which
+                      // are not part of auto-silent — stay armed.
                       await AlarmsChannel.cancelAll();
+                      await _sync();
                       await _refreshStatus();
                     }
                     if (mounted) setState(() {});

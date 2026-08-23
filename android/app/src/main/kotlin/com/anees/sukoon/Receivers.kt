@@ -153,3 +153,61 @@ class TimezoneChangedReceiver : BroadcastReceiver() {
         PrayerAlarmScheduler.rescheduleAfterBoot(context.applicationContext)
     }
 }
+
+/** "Did you pray X?" — the nudge that keeps the tracker honest. */
+class LogReminderReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val ctx = context.applicationContext
+        val prayer = intent.getStringExtra("prayer") ?: return
+        val date = intent.getStringExtra("date") ?: return
+        val title = intent.getStringExtra("title") ?: return
+        DndController.showLogNotification(
+            ctx,
+            prayer = prayer,
+            date = date,
+            title = title,
+            body = intent.getStringExtra("body") ?: "",
+            prayedLabel = intent.getStringExtra("prayedLabel") ?: "Prayed",
+            jamaatLabel = intent.getStringExtra("jamaatLabel") ?: "Jama'at",
+            savedLabel = intent.getStringExtra("savedLabel") ?: "Saved",
+        )
+    }
+}
+
+/**
+ * "Prayed" / "Jama'at" tapped on a log card.
+ *
+ * The tracker lives in sqflite and there is no Flutter engine here, so the tap is
+ * parked in native state and applied on the next app open — before the auto-miss
+ * sweep, so a prayer logged from the lock screen is never counted as qaza. The
+ * card is replaced with a "saved" line rather than just dismissed, so the tap
+ * visibly did something.
+ */
+class QuickLogReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val ctx = context.applicationContext
+        val prayer = intent.getStringExtra("prayer") ?: return
+        val date = intent.getStringExtra("date") ?: return
+        val status = intent.getStringExtra("status") ?: return
+        NativeState.appendPendingLog(ctx, date, prayer, status)
+        DndController.confirmLog(
+            ctx,
+            prayer,
+            intent.getStringExtra("title") ?: "Sukoon",
+            intent.getStringExtra("savedLabel") ?: "Saved",
+        )
+    }
+}
+
+/**
+ * Just after midnight: re-arm the next stretch of the stored month of prayer
+ * times, and re-arm this alarm for tomorrow.
+ *
+ * This is what makes a fixed payload behave like a live schedule — see
+ * [PrayerAlarmScheduler.armDailyRoll].
+ */
+class ScheduleRollReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        PrayerAlarmScheduler.scheduleAll(context.applicationContext)
+    }
+}

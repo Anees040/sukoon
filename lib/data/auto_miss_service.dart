@@ -1,6 +1,7 @@
 import 'package:sukoon/constants.dart';
 import 'package:sukoon/core/dates.dart';
 import 'package:sukoon/core/prefs.dart';
+import 'package:sukoon/data/pending_log_service.dart';
 import 'package:sukoon/data/prayer_log_repository.dart';
 import 'package:sukoon/data/qaza_repository.dart';
 import 'package:sukoon/prayer/prayer_service.dart';
@@ -15,6 +16,10 @@ import 'package:sukoon/prayer/prayer_window.dart';
 /// safe to call as often as you like: every write is either an INSERT that the
 /// primary key rejects on the second attempt, or a reconciliation that
 /// converges on the same set of rows.
+///
+/// It also owns the drain of notification taps ([PendingLogService]), so that
+/// ordering is guaranteed for every caller instead of depending on which
+/// lifecycle observer happens to run first.
 class AutoMissService {
   AutoMissService._();
 
@@ -36,6 +41,16 @@ class AutoMissService {
   }
 
   static Future<bool> _run() async {
+    // Notification taps come first, always. A prayer the user logged from the
+    // lock screen must be in the tracker BEFORE the sweep below decides what
+    // lapsed unlogged — otherwise it lands as a miss, adds a qaza, and the tap
+    // only undoes it on the pass after that.
+    final applied = await PendingLogService.drain();
+    for (final date in applied) {
+      await reconcileDay(date);
+    }
+    final drained = applied.isNotEmpty;
+
     final now = DateTime.now();
     final today = dateOnly(now);
     final todayKey = dateKey(today);
@@ -64,7 +79,7 @@ class AutoMissService {
     final earliest =
         today.subtract(const Duration(days: Defaults.autoMissMaxCatchupDays));
     if (from.isBefore(earliest)) from = earliest;
-    if (from.isAfter(today)) return false;
+    if (from.isAfter(today)) return drained;
 
     final dayCount = today.difference(from).inDays + 1;
     // One extra day of times: Isha's window ends at the NEXT day's Fajr.
@@ -120,7 +135,7 @@ class AutoMissService {
 
     final changed = await QazaRepository.reconcileDates(reconciles);
     if (sweptThrough != null) await Prefs.setAutoMissThrough(sweptThrough);
-    return changed;
+    return changed || drained;
   }
 
   /// Re-derives the ledger for a single day from whatever the log now says.

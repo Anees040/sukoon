@@ -90,6 +90,11 @@ class MainActivity : FlutterActivity() {
                         NativeState.clearPendingOffsets(this)
                         result.success(json)
                     }
+                    "drainPendingLogs" -> {
+                        val json = NativeState.pendingLogs(this)
+                        NativeState.clearPendingLogs(this)
+                        result.success(json)
+                    }
                     else -> result.notImplemented()
                 }
             }

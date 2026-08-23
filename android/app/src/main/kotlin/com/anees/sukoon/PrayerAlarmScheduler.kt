@@ -12,22 +12,27 @@ import java.util.Date
 
 /**
  * Reads the payload stored by Dart (see lib/prayer/schedule_payload.dart,
- * version 1) and (re)arms every alarm. Runs with no Flutter engine — boot
+ * version 2) and (re)arms every alarm. Runs with no Flutter engine — boot
  * receivers call straight into here.
  *
  * Request codes (stable, cancelled by recreating matching PendingIntents):
  *   1000+i silence starts · 2000+i ringer restores · 3000 manual end (legacy)
- *   3001 session end · 4000 nightly reminder · 5015/5030 delayed re-silence
- *   6000+i pre-azan heads-ups
+ *   3001 session end · 4000 nightly qaza reminder · 4100 nightly schedule roll
+ *   4200 nightly log nudge · 5015/5030 delayed re-silence · 6000+i pre-azan
+ *   7000+i "did you pray X?" nudges
  *
  * The session-end code is deliberately outside the 2000 block that
  * [cancelScheduledAlarms] sweeps: the alarm that un-silences a *running*
- * session must survive a reschedule, or the phone stays silent.
+ * session must survive a reschedule, or the phone stays silent. The roll code is
+ * outside it for the same reason — it is the heartbeat that keeps the other
+ * alarms alive.
  */
 object PrayerAlarmScheduler {
     const val ACTION_PRAYER_START = "com.anees.sukoon.PRAYER_START"
     const val ACTION_RESTORE = "com.anees.sukoon.RESTORE"
     const val ACTION_REMINDER = "com.anees.sukoon.REMINDER"
+    const val ACTION_LOG_REMINDER = "com.anees.sukoon.LOG_REMINDER"
+    const val ACTION_ROLL = "com.anees.sukoon.ROLL"
 
     /**
      * On a window restore: the session end that restore was armed for.
@@ -50,12 +55,27 @@ object PrayerAlarmScheduler {
     /** The one alarm that ends whatever silence session is running. */
     private const val RC_SESSION_END = 3001
     private const val RC_REMINDER = 4000
+    private const val RC_ROLL = 4100
+    private const val RC_NIGHT_LOG = 4200
     private const val RC_RESILENCE_15 = 5015
     private const val RC_RESILENCE_30 = 5030
     private const val RC_PRE_BASE = 6000
+    private const val RC_LOG_BASE = 7000
 
-    /** 7 days × 5 prayers = 35; headroom for safety. */
+    /**
+     * Per-kind cap on armed alarms, and the bound of the cancel sweep.
+     *
+     * Only `armHorizonHours` of the 30-day payload is ever armed at once — about
+     * ten silence windows and ten nudges for a 48-hour window — so this is
+     * headroom rather than a limit on how far ahead the app can see.
+     */
     private const val MAX_INSTANTS = 50
+
+    /** Just after midnight: no prayer is near, and the new day's times are due. */
+    private const val ROLL_HOUR = 0
+    private const val ROLL_MINUTE = 5
+
+    private const val DEFAULT_ARM_HORIZON_HOURS = 48
 
     private fun am(ctx: Context): AlarmManager =
         ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -93,6 +113,35 @@ object PrayerAlarmScheduler {
         }
     }
 
+    /**
+     * Doze-proof but not exact — for nudges.
+     *
+     * A "did you pray Asr?" card is useful within a few minutes of its time; it
+     * does not need the exact-alarm allowance, which Android rations and the user
+     * can revoke. Unlike setInexactRepeating this still fires in Doze, so a
+     * nightly reminder cannot drift into the small hours.
+     */
+    private fun inexact(ctx: Context, atMillis: Long, pi: PendingIntent) {
+        am(ctx).setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pi)
+    }
+
+    /** optString on a missing block returns null, on a missing key "". */
+    private fun JSONObject?.str(key: String, fallback: String): String {
+        val v = this?.optString(key)
+        return if (v.isNullOrEmpty()) fallback else v
+    }
+
+    /** Next occurrence of hour:minute strictly after [now]. */
+    private fun nextDailyAt(hour: Int, minute: Int, now: Long): Long =
+        Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= now) add(Calendar.DAY_OF_YEAR, 1)
+        }.timeInMillis
+
     private fun startIntent(ctx: Context) =
         Intent(ctx, PrayerAlarmReceiver::class.java).setAction(ACTION_PRAYER_START)
 
@@ -102,14 +151,23 @@ object PrayerAlarmScheduler {
     private fun reminderIntent(ctx: Context) =
         Intent(ctx, ReminderReceiver::class.java).setAction(ACTION_REMINDER)
 
+    private fun logIntent(ctx: Context) =
+        Intent(ctx, LogReminderReceiver::class.java).setAction(ACTION_LOG_REMINDER)
+
+    private fun rollIntent(ctx: Context) =
+        Intent(ctx, ScheduleRollReceiver::class.java).setAction(ACTION_ROLL)
+
     fun cancelScheduledAlarms(ctx: Context) {
         val manager = am(ctx)
         for (i in 0 until MAX_INSTANTS) {
             manager.cancel(broadcastPi(ctx, RC_START_BASE + i, startIntent(ctx)))
             manager.cancel(broadcastPi(ctx, RC_END_BASE + i, restoreIntent(ctx)))
             manager.cancel(broadcastPi(ctx, RC_PRE_BASE + i, reminderIntent(ctx)))
+            manager.cancel(broadcastPi(ctx, RC_LOG_BASE + i, logIntent(ctx)))
         }
         manager.cancel(broadcastPi(ctx, RC_REMINDER, reminderIntent(ctx)))
+        manager.cancel(broadcastPi(ctx, RC_NIGHT_LOG, reminderIntent(ctx)))
+        // RC_ROLL is NOT swept: it is what re-arms everything above.
     }
 
     // ---- session end: the alarm that un-silences the phone ----
@@ -212,7 +270,30 @@ object PrayerAlarmScheduler {
             // Always, even when there is no payload or the master switch is off:
             // a phone left silenced must get its ringer back regardless.
             reconcileSession(ctx)
+            // And the heartbeat that will do all of this again tomorrow.
+            armDailyRoll(ctx)
         }
+    }
+
+    /**
+     * The heartbeat that makes a stored schedule behave like a live one.
+     *
+     * Prayer times move by about a minute a day, so a window armed weeks out is
+     * wrong by a lot. Instead Dart stores a month of times and this alarm — just
+     * after midnight, when no prayer is near — re-arms the next `armHorizonHours`
+     * from that store and re-arms itself. The phone therefore silences at
+     * *today's* correct time for whichever city the user picked, without the app
+     * ever being opened.
+     *
+     * The horizon is deliberately far longer than the roll period, so one missed
+     * roll costs nothing: yesterday's arming already covers today.
+     */
+    fun armDailyRoll(ctx: Context) {
+        inexact(
+            ctx,
+            nextDailyAt(ROLL_HOUR, ROLL_MINUTE, System.currentTimeMillis()),
+            broadcastPi(ctx, RC_ROLL, rollIntent(ctx)),
+        )
     }
 
     private fun armFromPayload(ctx: Context) {
@@ -222,21 +303,39 @@ object PrayerAlarmScheduler {
         } catch (_: Exception) {
             return
         }
-        if (!payload.optBoolean("masterEnabled", false)) return
-
         val now = System.currentTimeMillis()
+
+        // Auto-silent is one feature among several. The tracker nudges and the
+        // nightly qaza reminder are not part of it, so they have to survive the
+        // master switch being off — this used to return early for all of them,
+        // which quietly killed the nightly reminder along with the silencing.
+        if (payload.optBoolean("masterEnabled", false)) {
+            armSilenceWindows(ctx, payload, now)
+        }
+        armLogReminders(ctx, payload, now)
+        armNightLog(ctx, payload, now)
+        armQazaReminder(ctx, payload, now)
+    }
+
+    /** How far ahead we hand alarms to AlarmManager; the roll extends it. */
+    private fun horizonEnd(payload: JSONObject, now: Long): Long {
+        val hours = payload
+            .optInt("armHorizonHours", DEFAULT_ARM_HORIZON_HOURS)
+            .coerceIn(1, 24 * 60)
+        return now + hours * 3_600_000L
+    }
+
+    private fun armSilenceWindows(ctx: Context, payload: JSONObject, now: Long) {
         val notifEnabled = payload.optBoolean("notifEnabled", true)
         val preAzanMinutes = payload.optInt("preAzanMinutes", 0)
-        
+
         val strings = payload.optJSONObject("strings")
-        val endNowLabel = strings?.optString("endNow")
-            .let { if (it.isNullOrEmpty()) "End now" else it }
-        val delay15Label = strings?.optString("delay15")
-            .let { if (it.isNullOrEmpty()) "+15m" else it }
-        val delay30Label = strings?.optString("delay30")
-            .let { if (it.isNullOrEmpty()) "+30m" else it }
-            
+        val endNowLabel = strings.str("endNow", "End now")
+        val delay15Label = strings.str("delay15", "+15m")
+        val delay30Label = strings.str("delay30", "+30m")
+
         val instants = payload.optJSONArray("instants") ?: return
+        val until = horizonEnd(payload, now)
 
         var idx = 0
         for (i in 0 until instants.length()) {
@@ -245,6 +344,9 @@ object PrayerAlarmScheduler {
             val start = inst.optLong("start", -1L)
             val end = inst.optLong("end", -1L)
             if (end <= now) continue // window fully in the past
+            // Instants are sorted ascending, so once one is past the horizon so
+            // is every one after it. The nightly roll picks these up.
+            if (start > until) break
 
             if (start > now) {
                 val si = startIntent(ctx)
@@ -288,27 +390,83 @@ object PrayerAlarmScheduler {
             )
             idx++
         }
+    }
 
-        val reminder = payload.optJSONObject("reminder")
-        if (reminder != null && reminder.optBoolean("enabled", false)) {
-            val cal = Calendar.getInstance().apply {
-                set(Calendar.HOUR_OF_DAY, reminder.optInt("hour", 21))
-                set(Calendar.MINUTE, reminder.optInt("minute", 0))
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
-                if (timeInMillis <= now) add(Calendar.DAY_OF_YEAR, 1)
-            }
-            val ri = reminderIntent(ctx)
-                .putExtra("title", reminder.optString("title"))
-                .putExtra("body", reminder.optString("body"))
-                .putExtra("id", DndController.NOTIF_ID_REMINDER)
-            am(ctx).setInexactRepeating(
-                AlarmManager.RTC_WAKEUP,
-                cal.timeInMillis,
-                AlarmManager.INTERVAL_DAY,
-                broadcastPi(ctx, RC_REMINDER, ri),
-            )
+    /**
+     * "Did you pray X?" a few minutes after each jamat window.
+     *
+     * Ungated by the master switch on purpose: the tracker is a separate feature
+     * from auto-silent, and someone who silences their own phone still wants an
+     * accurate qaza count. A v1 payload has no `logReminder` block, so nothing is
+     * armed until Dart pushes a v2 one on the next app open.
+     */
+    private fun armLogReminders(ctx: Context, payload: JSONObject, now: Long) {
+        val block = payload.optJSONObject("logReminder") ?: return
+        if (!block.optBoolean("enabled", false)) return
+        val logs = payload.optJSONArray("logs") ?: return
+
+        val strings = payload.optJSONObject("strings")
+        val body = strings.str("logBody", "Tap to log it.")
+        val prayedLabel = strings.str("logPrayed", "Prayed")
+        val jamaatLabel = strings.str("logJamaat", "Jama'at")
+        val savedLabel = strings.str("logSaved", "Saved")
+        val until = horizonEnd(payload, now)
+
+        var idx = 0
+        for (i in 0 until logs.length()) {
+            if (idx >= MAX_INSTANTS) break
+            val log = logs.optJSONObject(i) ?: continue
+            val at = log.optLong("at", -1L)
+            if (at <= now) continue
+            if (at > until) break // sorted ascending; the roll picks up the rest
+            val li = logIntent(ctx)
+                .putExtra("prayer", log.optString("prayer"))
+                .putExtra("date", log.optString("date"))
+                .putExtra("title", log.optString("title"))
+                .putExtra("body", body)
+                .putExtra("prayedLabel", prayedLabel)
+                .putExtra("jamaatLabel", jamaatLabel)
+                .putExtra("savedLabel", savedLabel)
+            inexact(ctx, at, broadcastPi(ctx, RC_LOG_BASE + idx, li))
+            idx++
         }
+    }
+
+    /**
+     * The one nudge that keeps working when everything else has run dry: it comes
+     * from the payload's own settings rather than from the schedule, so even a
+     * phone that has not been opened past the stored horizon still gets asked to
+     * log its namaz.
+     */
+    private fun armNightLog(ctx: Context, payload: JSONObject, now: Long) {
+        val block = payload.optJSONObject("nightLog") ?: return
+        if (!block.optBoolean("enabled", false)) return
+        val ri = reminderIntent(ctx)
+            .putExtra("title", block.str("title", "Today's namaz"))
+            .putExtra("body", block.str("body", ""))
+            .putExtra("id", DndController.NOTIF_ID_NIGHT_LOG)
+        inexact(
+            ctx,
+            nextDailyAt(block.optInt("hour", 21), block.optInt("minute", 45), now),
+            broadcastPi(ctx, RC_NIGHT_LOG, ri),
+        )
+    }
+
+    private fun armQazaReminder(ctx: Context, payload: JSONObject, now: Long) {
+        val block = payload.optJSONObject("reminder") ?: return
+        if (!block.optBoolean("enabled", false)) return
+        val ri = reminderIntent(ctx)
+            .putExtra("title", block.str("title", "Qaza reminder"))
+            .putExtra("body", block.str("body", ""))
+            .putExtra("id", DndController.NOTIF_ID_REMINDER)
+        // One-shot, re-armed by the nightly roll and by every app open, rather
+        // than setInexactRepeating: repeating alarms are not allowWhileIdle, so
+        // in Doze a 9 PM reminder could surface at 2 AM.
+        inexact(
+            ctx,
+            nextDailyAt(block.optInt("hour", 21), block.optInt("minute", 0), now),
+            broadcastPi(ctx, RC_REMINDER, ri),
+        )
     }
 
     // ---- masjid mode ----
@@ -342,6 +500,28 @@ object PrayerAlarmScheduler {
         // the feature off.
         cancelDelayedSilence(ctx)
         DndController.restoreRinger(ctx)
+        // Make the stored payload agree. Without this, a re-arm from the stale
+        // payload — the nightly roll, a reboot, an app update — could silence the
+        // phone again after the user switched auto-silent off, if the app died
+        // before Dart pushed the updated payload.
+        setPayloadMasterEnabled(ctx, false)
+        // Keep the heartbeat: the tracker nudges and the nightly reminder are not
+        // part of auto-silent and still need re-arming every night. Dart re-pushes
+        // immediately after this, which brings them back now rather than at
+        // midnight; this is the fallback if that push never happens.
+        armDailyRoll(ctx)
+    }
+
+    private fun setPayloadMasterEnabled(ctx: Context, enabled: Boolean) {
+        val json = NativeState.scheduleJson(ctx) ?: return
+        try {
+            NativeState.setScheduleJson(
+                ctx,
+                JSONObject(json).put("masterEnabled", enabled).toString(),
+            )
+        } catch (_: Exception) {
+            // An unparseable payload arms nothing anyway.
+        }
     }
 
     /**
