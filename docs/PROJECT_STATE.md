@@ -37,7 +37,7 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
 | **Review-fix A** | qaza double-increment + auto-miss | ✅ done (2026-08-24) · analyze 0 issues, 114 tests pass |
 | Review-fix B | stuck-silent: restore alarms never armed | ✅ done (2026-08-24) · analyze 0 issues, 121 tests pass |
 | Review-fix C | real phone notifications + 30-day smart schedule | ✅ done (2026-08-24) · analyze 0 issues, 140 tests pass |
-| Review-fix D | professional compass (native rotation vector) | ⬜ pending |
+| Review-fix D | professional compass (native rotation vector) | ✅ done (2026-08-24) · analyze 0 issues, 154 tests pass |
 | Review-fix E | polish sweep + final green gate | ⬜ pending |
 
 ## Decision log (v0 deviations from Master Plan — intentional)
@@ -54,9 +54,16 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
    in pubspec and bundled (~1 MB raw / ~556 KB in the AAB) — OEM Urdu fallbacks
    were rendering naskh, not Nastaliq. Medium + SemiBold sit in assets/fonts/
    undeclared, so they cost nothing; delete them for tidiness.
-4. **Compass:** `sensors_plus` rotation-vector math instead of the
+4. ~~**Compass:** `sensors_plus` rotation-vector math instead of the
    flutter_qiblah package (one less transitive dependency; qibla_math.dart
-   is ours and unit-tested).
+   is ours and unit-tested).~~
+   **SUPERSEDED (Review-fix D):** the compass now reads Android's fused
+   `TYPE_ROTATION_VECTOR` over the `sukoon/compass` EventChannel — which is what
+   `Channels.compass` in lib/constants.dart always described. `sensors_plus` is
+   gone from pubspec. It could only deliver *raw* accelerometer/magnetometer/
+   gyroscope at a 200 ms default interval and could not reach the platform fusion
+   at all, so no amount of Dart filtering made it feel live. qibla_math.dart is
+   unchanged and still ours.
 5. **Streak rule:** excused (period) days count as COMPLETE for streaks and
    are excluded from month denominators — “your streak stays safe.”
 
@@ -580,5 +587,137 @@ phone script rather than by tests.
 +1 KB of Kotlin, +12 KB of Dart, no new packages and no new assets — the extra
 Dart is the payload builders, the pending-log parser and 16 l10n strings. Still
 ~6 MB under the 25 MB cap.
+
+### Review-fix D · 2026-08-24 — the compass stops crawling
+
+**Reported:** "the movement of compass sucks and not professional — as I rotate
+the phone the compass didn't follow and moves like a snail. I have seen too many
+professional apps in which qibla tracker works so fine."
+
+**Root cause — two independent defects, and the second is the snail.**
+
+1. **The sensors were sampled at 5 Hz.** `accelerometerEventStream()`,
+   `magnetometerEventStream()` and `gyroscopeEventStream()` were all called with
+   no `samplingPeriod`, so `sensors_plus` used its default
+   `SensorInterval.normalInterval` — **200 ms**. Five updates a second on a
+   60–120 Hz display can only ever look like a slideshow.
+2. **The animation ran at literally a quarter of real time.** The spring
+   integrator lived *inside the sensor stream callback* (qibla_screen.dart:64–98)
+   and clamped its own timestep: `dt = dt.clamp(0.008, 0.05)`. Events arrived
+   every 200 ms, so each step advanced the simulation by **50 ms while 200 ms of
+   wall clock passed**. This is the bug. It is not a tuning problem — a physics
+   step clocked by data arrival is wrong at any stiffness, and every attempt to
+   fix it by raising `k` would have made it jitter without making it faster.
+3. **Four filters in series.** `_vecAlpha = 0.42` on the raw vectors, then a
+   `_alpha = 0.34` circular EMA on the azimuth, then a `_magCorrection = 0.11`
+   complementary blend, then the spring. At 5 Hz the 0.11 blend alone has a time
+   constant near 1.8 s.
+4. **The gyro was deliberately scaled to `0.80`**, so a fast turn undershot by
+   20% and then had to be dragged the rest of the way by the slowest filter in
+   the chain — i.e. the faster you turned, the worse it lagged, which is exactly
+   what was reported.
+5. **No magnetic declination.** `getOrientation`-style maths yields a heading
+   from *magnetic* north, but `qiblaBearing` is a great-circle bearing from
+   *true* north. In Pakistan that is a systematic ~2° error against a ±3°
+   alignment window.
+6. **`setState` on the whole screen per event** — rebuilding the `ListView`, the
+   readout, a 40-sample circular-mean noise check and the dial together. Harmless
+   at 5 Hz, fatal at 50, so the rate could not simply be raised.
+7. **Three sensor streams that never stopped.** `IndexedStack` in the shell keeps
+   every tab alive, so the accelerometer, magnetometer and gyroscope ran from
+   launch until the process died — on the home tab, the tracker, everywhere.
+8. **Calibration inferred from heading scatter.** `isNoisy()` could not tell an
+   uncalibrated magnetometer from a user who was walking, and ignored the signal
+   the platform actually provides.
+
+**Fix — let the platform do the fusion, and drive motion from frames.**
+
+`TYPE_ROTATION_VECTOR` is fused by Android itself (usually in the sensor hub):
+drift-free, already tilt-compensated, available at 50 Hz, and unreachable from
+Dart. Moving there deletes the entire hand-rolled filter chain rather than
+retuning it, and lets `sensors_plus` go.
+
+- android/…/SukoonCompass.kt (new): `EventChannel.StreamHandler` on
+  `sukoon/compass` — the name `lib/constants.dart` has always used. Registers at
+  `SENSOR_DELAY_GAME` (20 ms), prefers `TYPE_ROTATION_VECTOR`, falls back to
+  `TYPE_GEOMAGNETIC_ROTATION_VECTOR` (gyro-less, cheaper, present on most budget
+  phones) and then to raw accel+mag. `getRotationMatrixFromVector` →
+  `remapCoordinateSystem` for the current display rotation (without which the
+  dial reads 90° out in landscape) → `getOrientation`, then
+  `GeomagneticField.declination` for true north. Emits `{heading, accuracy}`,
+  skipping sub-0.05° changes so a phone on a table costs nothing. Guards the
+  OEM bug where `event.values` has 5 elements and
+  `getRotationMatrixFromVector` throws.
+- lib/qibla/heading_smoother.dart (new, pure): `1 - e^(-dt/tau)` smoothing with
+  tau adapting from 0.13 s at rest to 0.035 s during a turn (square-root
+  response, so a modest 10° turn is already snappy). Frame-rate independent by
+  construction, which is the property the old integrator lacked. Keeps the value
+  **unwrapped** — it may read 725° — because `Transform.rotate` takes an absolute
+  angle and a 359°→1° step would otherwise spin the rose the long way round.
+- lib/qibla/compass_service.dart: 183 lines of fusion replaced by a ~70-line
+  typed channel wrapper. `CompassReading.needsCalibration` reads the platform's
+  own accuracy; `isNoisy` deleted.
+- lib/features/qibla/qibla_screen.dart: a `Ticker` drives `advance()` once per
+  frame with the real elapsed time; readings only move the target. The dial sits
+  behind a `RepaintBoundary` + `ValueNotifier` and the readout behind a second
+  notifier that updates only when the whole degree **or** the aligned state
+  changes — so its lime text can never disagree with the dial's lime border,
+  and text layout does not churn 50×/s. Sensors stop when the tab is offscreen
+  (`TickerMode.of`) or the app is backgrounded (`didChangeAppLifecycleState`),
+  and the smoother resets on restart so returning to the tab snaps rather than
+  animating a turn the user never made. The ticker stops itself once settled.
+  **No visual constant changed** — same 320 px dial, same tokens, same painter.
+- lib/features/shell/app_shell.dart: the qibla child is wrapped in
+  `TickerMode(enabled: _index == 3, …)`, which is how the screen learns it is
+  offscreen. Fixes fault 7.
+- pubspec.yaml: `sensors_plus` removed (with a note saying why, so nobody adds it
+  back).
+
+**A crash the tests caught.** `_onReading` first called `ticker.start()`
+unconditionally. `Ticker.start()` asserts when already active, and readings
+arrive at 50 Hz while the dial is still catching up — so this would have thrown
+on the first turn in a debug build. Now guarded by `isActive`, and `_lastFrame`
+is cleared on start because `Ticker.elapsed` restarts near zero (a stale stamp
+would make the first `dt` negative and silently cost a frame).
+
+**Tests: 140 → 154.** `flutter analyze`: 0 issues. Kotlin compiles (verified by
+the release AAB build).
+- test/heading_smoother_test.dart (new, pure, 14 tests). The load-bearing one is
+  *"is frame-rate independent — the whole point"*: equal wall-clock time must
+  produce an equal angle at 30, 60 and 120 fps, which the old integrator failed
+  by 4×. Plus: first reading adopted not animated; a zero/negative/NaN timestep
+  cannot move the dial; convergence; ≥90% of a 45° flick covered within 250 ms;
+  never overshoots; the short way across the 359/0 seam in both directions with
+  correct unwrapping past 360 and below 0; a big turn tracked faster than a small
+  correction; settles so the ticker can stop, in under ~2 s; a 3 s stalled frame
+  snaps without extrapolating past the target; `reset()` makes the next reading
+  adopt; and the `e^(-a)·e^(-a) = e^(-2a)` identity the frame-rate independence
+  rests on.
+
+The sensor plumbing itself has no seam a unit test can reach, so it is covered by
+the phone script rather than by tests. Nothing was weakened: `qibla_math.dart`
+and its suite are untouched.
+
+**Known limitation, deliberately not addressed.** The dial assumes the phone is
+held roughly flat, as the v0 draft also did and as the rose-dial metaphor
+implies; azimuth from `getOrientation` degrades when the device is held upright
+because the Z axis goes horizontal. Adding posture switching is a UX change, and
+this wave was scoped to responsiveness.
+
+**Size after Review-fix D.** Same arm64-only command:
+
+| Slice | Review-fix C | Review-fix D | Δ |
+|---|---|---|---|
+| **app-release.aab total** | **18.97 MB** | **18.96 MB** | **−0.01 MB** |
+| ├ base/lib (native, arm64) | 8 MB | 8 MB | — |
+| ├ base/dex | 557 KB | 557 KB | — |
+| ├ base/assets | 676 KB | 673 KB | −3 KB |
+| ├ base/res | 3 MB | 3 MB | — |
+| └ package:sukoon (our Dart) | 283 KB | 282 KB | −1 KB |
+
+A wave that made the app **smaller**: dropping `sensors_plus` (and its two
+plugin packages) more than paid for the new Kotlin file, and
+compass_service.dart lost more Dart than heading_smoother.dart added.
+
 
 

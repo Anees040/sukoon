@@ -10,15 +10,20 @@ import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 /**
- * Two MethodChannels — keep names in sync with lib/constants.dart
- * (Channels.dnd / Channels.alarms) and the wrappers in lib/native/.
+ * Two MethodChannels plus one EventChannel — keep names in sync with
+ * lib/constants.dart (Channels.dnd / Channels.alarms / Channels.compass) and
+ * the wrappers in lib/native/ and lib/qibla/.
  */
 class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "sukoon/compass")
+            .setStreamHandler(SukoonCompass(this))
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "sukoon/dnd")
             .setMethodCallHandler { call, result ->

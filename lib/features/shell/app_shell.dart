@@ -104,12 +104,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return Scaffold(
       body: IndexedStack(
         index: _index,
-        children: const [
-          HomeScreen(),
-          TrackerScreen(),
-          QazaScreen(),
-          QiblaScreen(),
-          SettingsScreen(),
+        children: [
+          const HomeScreen(),
+          const TrackerScreen(),
+          const QazaScreen(),
+          // IndexedStack keeps every tab alive, so the qibla screen's sensor
+          // subscription would otherwise run from launch until the app dies —
+          // on every other tab too. TickerMode is how it learns it is offscreen.
+          TickerMode(enabled: _index == 3, child: const QiblaScreen()),
+          const SettingsScreen(),
         ],
       ),
       bottomNavigationBar: NavigationBar(

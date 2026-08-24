@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
@@ -9,12 +10,25 @@ import 'package:sukoon/core/prefs.dart';
 import 'package:sukoon/features/common/widgets.dart';
 import 'package:sukoon/l10n/gen/app_localizations.dart';
 import 'package:sukoon/qibla/compass_service.dart';
+import 'package:sukoon/qibla/heading_smoother.dart';
 import 'package:sukoon/qibla/qibla_math.dart';
 import 'package:sukoon/theme.dart';
 
 /// Qibla compass — Islam-360-style live dial: the rose rotates as the phone
 /// turns, a drawn Kaaba marker sits at the qibla bearing, and the dial
 /// glows + pulses gold→sage with a haptic when aligned (±3°).
+///
+/// **Motion is driven by the frame ticker, not by sensor events.** Readings only
+/// move a target; [HeadingSmoother] closes the gap once per frame with the real
+/// elapsed time. The draft integrated its spring inside the stream callback with
+/// a timestep clamped to 50 ms while events arrived every 200 ms, so the dial
+/// advanced 50 ms of simulation per 200 ms of wall clock — a quarter speed that
+/// no stiffness value can undo.
+///
+/// Only the dial and the readout rebuild per frame, each behind its own
+/// [ValueNotifier] and the dial behind a [RepaintBoundary]. Calling `setState`
+/// on this whole `ListView` 50 times a second is itself enough to drop frames on
+/// an entry-level phone, which reads as exactly the lag we are fixing.
 class QiblaScreen extends StatefulWidget {
   const QiblaScreen({super.key});
 
@@ -23,91 +37,200 @@ class QiblaScreen extends StatefulWidget {
 }
 
 class _QiblaScreenState extends State<QiblaScreen>
-    with SingleTickerProviderStateMixin {
-  StreamSubscription<double>? _sub;
+    with TickerProviderStateMixin, WidgetsBindingObserver {
+  static const _alignedWithinDeg = 3.0;
 
-  /// Continuous (unwrapped) heading for buttery rotation — never spins
-  /// backwards across the 359°→0° seam.
-  double? _heading;
-  double _headingVelocity = 0.0; // deg/s for damped visual motion
-  int? _lastTickUs;
+  /// Low accuracy has to persist this long before we nag. Registering a sensor
+  /// often reports UNRELIABLE for the first instant.
+  static const _calibrationGrace = Duration(seconds: 2);
+
+  StreamSubscription<CompassReading>? _sub;
+  Ticker? _ticker;
+  Duration? _lastFrame;
+
+  final _smoother = HeadingSmoother();
+
+  /// Latest reading from the platform — the target, not what is drawn.
+  double? _target;
+
+  /// Unwrapped smoothed angle, straight to `Transform.rotate`. Unwrapped so a
+  /// 359°→1° step does not spin the rose the long way round.
+  final _dialHeading = ValueNotifier<double>(0);
+
+  /// The readout has nothing to show between whole degrees, so it updates only
+  /// when the number changes — or when alignment flips, so its lime text can
+  /// never disagree with the dial's lime border.
+  final _readoutHeading = ValueNotifier<double>(0);
+  int? _shownDeg;
+  bool _shownAligned = false;
+
+  bool _hasFix = false;
   bool _noSensor = false;
-  bool _wasAligned = false;
-  final List<double> _recent = [];
+  bool _needsCalibration = false;
+  Timer? _calibrationTimer;
+
+  bool _visible = true;
+  bool _foreground = true;
 
   late final AnimationController _pulse;
+  bool _wasAligned = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _pulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
     );
-    _sub = CompassService().headingStream().listen(
-      (h) {
-        _recent.add(h);
-        if (_recent.length > 40) _recent.removeAt(0);
+  }
 
-        final qibla = qiblaBearing(Prefs.lat, Prefs.lng);
-        final aligned = angleDelta(h, qibla).abs() <= 3.0;
-        if (aligned && !_wasAligned) {
-          HapticFeedback.mediumImpact();
-          _pulse.repeat(reverse: true);
-        } else if (!aligned && _wasAligned) {
-          _pulse.stop();
-          _pulse.value = 0;
-        }
-        _wasAligned = aligned;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // The shell keeps every tab alive in an IndexedStack, so without this the
+    // magnetometer ran from launch until the app died — on the home tab, on the
+    // tracker, everywhere. TickerMode.of registers a dependency, so this fires
+    // when the qibla tab is selected or left.
+    final visible = TickerMode.of(context);
+    if (visible != _visible) {
+      _visible = visible;
+      _applySensorState();
+    }
+  }
 
-        if (!mounted) return;
-        setState(() {
-          final nowUs = DateTime.now().microsecondsSinceEpoch;
-          if (_heading == null) {
-            _heading = h;
-            _headingVelocity = 0.0;
-            _lastTickUs = nowUs;
-            return;
-          }
-
-          final prevUs = _lastTickUs ?? nowUs;
-          _lastTickUs = nowUs;
-          var dt = (nowUs - prevUs) / 1000000.0;
-          dt = dt.clamp(0.008, 0.05);
-
-          // Convert wrapped heading target into a nearby unwrapped target.
-          final target = _heading! + angleDelta(_heading!, h);
-          final error = target - _heading!;
-          final absError = error.abs();
-          final response = (absError / 45.0).clamp(0.0, 1.0);
-
-          // Adaptive damping: fast settle on big changes, calm near target.
-          final k = 22.0 + 38.0 * response; // stiffness
-          final c = 10.8 + 5.8 * response; // damping
-          final accel = k * error - c * _headingVelocity;
-          _headingVelocity += accel * dt;
-          final maxVel = 220.0 + 360.0 * response;
-          _headingVelocity = _headingVelocity.clamp(-maxVel, maxVel);
-          _heading = _heading! + _headingVelocity * dt;
-
-          // Snap earlier once effectively settled so users don't wait on-table.
-          if (absError < 0.65 && _headingVelocity.abs() < 4.0) {
-            _heading = target;
-            _headingVelocity = 0.0;
-          }
-        });
-      },
-      onError: (Object _) {
-        if (mounted) setState(() => _noSensor = true);
-      },
-    );
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = state == AppLifecycleState.resumed;
+    if (foreground != _foreground) {
+      _foreground = foreground;
+      _applySensorState();
+    }
   }
 
   @override
   void dispose() {
-    _sub?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _calibrationTimer?.cancel();
+    _stop();
+    _ticker?.dispose();
+    _dialHeading.dispose();
+    _readoutHeading.dispose();
     _pulse.dispose();
     super.dispose();
+  }
+
+  void _applySensorState() {
+    if (_visible && _foreground) {
+      _start();
+    } else {
+      _stop();
+    }
+  }
+
+  void _start() {
+    if (_sub != null) return;
+    // Coordinates are read here rather than once in initState, so returning to
+    // this tab after changing city picks up the new location and declination.
+    _sub = CompassService()
+        .readings(lat: Prefs.lat, lng: Prefs.lng)
+        .listen(_onReading, onError: _onSensorError);
+  }
+
+  void _stop() {
+    _sub?.cancel();
+    _sub = null;
+    _ticker?.stop();
+    _lastFrame = null;
+    // The phone may be pointing somewhere else entirely by the time we come
+    // back; snapping there beats animating a turn the user never made.
+    _smoother.reset();
+    _target = null;
+    _pulse.stop();
+    _pulse.value = 0;
+    _wasAligned = false;
+  }
+
+  void _onSensorError(Object _) {
+    if (mounted && !_noSensor) setState(() => _noSensor = true);
+  }
+
+  void _onReading(CompassReading r) {
+    _target = r.heading;
+    _trackCalibration(r.needsCalibration);
+
+    if (!_hasFix) {
+      if (!mounted) return;
+      setState(() => _hasFix = true);
+    }
+    // Readings land at 50 Hz and the ticker keeps running while the dial
+    // catches up — Ticker.start() asserts if it is already active.
+    final ticker = _ticker ??= createTicker(_onFrame);
+    if (!ticker.isActive) {
+      // Ticker.elapsed restarts near zero, so a stamp from the previous run
+      // would make the first dt negative and cost a frame.
+      _lastFrame = null;
+      ticker.start();
+    }
+  }
+
+  void _onFrame(Duration elapsed) {
+    final target = _target;
+    if (target == null) return;
+
+    final last = _lastFrame;
+    _lastFrame = elapsed;
+    // First frame after a start has no previous stamp; one 60 Hz step is a
+    // safe stand-in and the smoother is frame-rate independent anyway.
+    final dt = last == null
+        ? 1 / 60
+        : (elapsed - last).inMicroseconds / Duration.microsecondsPerSecond;
+
+    final heading = _smoother.advance(target: target, dt: dt);
+    _dialHeading.value = heading;
+
+    final shown = normalizeDegrees(heading);
+    final aligned =
+        angleDelta(shown, qiblaBearing(Prefs.lat, Prefs.lng)).abs() <=
+            _alignedWithinDeg;
+
+    if (shown.round() != _shownDeg || aligned != _shownAligned) {
+      _shownDeg = shown.round();
+      _shownAligned = aligned;
+      _readoutHeading.value = heading;
+    }
+
+    if (aligned != _wasAligned) {
+      _wasAligned = aligned;
+      if (aligned) {
+        HapticFeedback.mediumImpact();
+        _pulse.repeat(reverse: true);
+      } else {
+        _pulse.stop();
+        _pulse.value = 0;
+      }
+    }
+
+    // Nothing left to move and no new reading pending — stop burning frames.
+    if (_smoother.settled) _ticker?.stop();
+  }
+
+  /// Debounced so a momentary UNRELIABLE at registration never flashes the
+  /// banner, while a genuine recovery clears it at once.
+  void _trackCalibration(bool needs) {
+    if (!needs) {
+      _calibrationTimer?.cancel();
+      _calibrationTimer = null;
+      if (_needsCalibration && mounted) {
+        setState(() => _needsCalibration = false);
+      }
+      return;
+    }
+    if (_needsCalibration || _calibrationTimer != null) return;
+    _calibrationTimer = Timer(_calibrationGrace, () {
+      _calibrationTimer = null;
+      if (mounted) setState(() => _needsCalibration = true);
+    });
   }
 
   @override
@@ -124,17 +247,31 @@ class _QiblaScreenState extends State<QiblaScreen>
           const SizedBox(height: 16),
           if (_noSensor)
             _StaticFallback(qibla: qibla, pulse: _pulse)
-          else if (_heading == null)
+          else if (!_hasFix)
             const Padding(
               padding: EdgeInsets.only(top: 96),
               child: Center(child: CircularProgressIndicator()),
             )
           else ...[
-            _Dial(heading: _heading!, qibla: qibla, pulse: _pulse, live: true),
+            RepaintBoundary(
+              child: ValueListenableBuilder<double>(
+                valueListenable: _dialHeading,
+                builder: (_, heading, __) => _Dial(
+                  heading: heading,
+                  qibla: qibla,
+                  pulse: _pulse,
+                  live: true,
+                ),
+              ),
+            ),
             const SizedBox(height: 20),
-            _Readout(heading: _heading!, qibla: qibla),
+            ValueListenableBuilder<double>(
+              valueListenable: _readoutHeading,
+              builder: (_, heading, __) =>
+                  _Readout(heading: heading, qibla: qibla),
+            ),
             const SizedBox(height: 16),
-            if (CompassService.isNoisy(_recent))
+            if (_needsCalibration)
               SectionCard(
                 borderColor: SukoonColors.warning,
                 child: Row(

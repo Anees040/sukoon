@@ -25,8 +25,11 @@ dependencies:
   path: ^1.9.0
   # One-time coarse location.
   geolocator: ^13.0.1
-  # Magnetometer + accelerometer for qibla compass.
-  sensors_plus: ^6.1.0
+  # NOTE: no sensors package. The qibla compass reads Android's fused
+  # TYPE_ROTATION_VECTOR over the sukoon/compass EventChannel — the platform
+  # fusion is drift-free, tilt-compensated and available at 50 Hz, none of which
+  # raw accelerometer/magnetometer streams at their 5 Hz default can match.
+  # See android/.../SukoonCompass.kt and lib/qibla/heading_smoother.dart.
   # Tiny dependency to render one offline SVG on Qibla screen without raster bloat.
   flutter_svg: ^2.0.17
   # Code-driven animations (no Lottie/GIF \u2014 size budget).
