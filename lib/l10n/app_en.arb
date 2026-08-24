@@ -23,6 +23,26 @@
   "retry": "Try again",
 
   "homeNextPrayer": "Next prayer",
+  "countdownHoursMinutes": "{hours}h {minutes}m",
+  "@countdownHoursMinutes": {
+    "description": "Countdown to the next prayer when it is over an hour away, e.g. '1h 12m'. Both values are pre-formatted strings so the zero padding survives. TODO-URDU-REVIEW: the Urdu uses the plural گھنٹے; a one-hour countdown would strictly read گھنٹہ.",
+    "placeholders": {
+      "hours": { "type": "String" },
+      "minutes": { "type": "String" }
+    }
+  },
+  "countdownMinutesSeconds": "{minutes}m {seconds}s",
+  "@countdownMinutesSeconds": {
+    "description": "Countdown to the next prayer inside the last hour, e.g. '12m 05s'.",
+    "placeholders": {
+      "minutes": { "type": "String" },
+      "seconds": { "type": "String" }
+    }
+  },
+  "countdownNow": "now",
+  "@countdownNow": {
+    "description": "Shown in place of the countdown the moment it reaches zero, i.e. the prayer time has arrived."
+  },
   "homeAutoSilenceAt": "Auto-silent at {time} for {minutes} min",
   "@homeAutoSilenceAt": {
     "placeholders": {
@@ -48,6 +68,16 @@
   },
   "minutesFull": "{minutes} minutes",
   "@minutesFull": {
+    "placeholders": { "minutes": { "type": "int" } }
+  },
+  "minutesShort": "{minutes}m",
+  "@minutesShort": {
+    "description": "Compact minutes for a slider tooltip, e.g. '15m'. Must stay very short. TODO-URDU-REVIEW: the Urdu uses م as a one-letter stand-in for منٹ so it fits; replace if that reads wrong.",
+    "placeholders": { "minutes": { "type": "int" } }
+  },
+  "minutesShortPlus": "+{minutes}m",
+  "@minutesShortPlus": {
+    "description": "Same as minutesShort with a leading sign, for the jamat delay column, e.g. '+15m'. Renders in a 44 px column, so it must stay very short. TODO-URDU-REVIEW: same م abbreviation, and the sign may want to sit on the other side in RTL.",
     "placeholders": { "minutes": { "type": "int" } }
   },
 

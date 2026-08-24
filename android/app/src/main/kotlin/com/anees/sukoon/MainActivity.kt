@@ -19,11 +19,24 @@ import io.flutter.plugin.common.MethodChannel
  * the wrappers in lib/native/ and lib/qibla/.
  */
 class MainActivity : FlutterActivity() {
+    /**
+     * Held so [onDestroy] can unregister the sensor listener.
+     *
+     * Dart cancels the stream when the qibla tab goes offscreen or the app is
+     * backgrounded, and that path runs [SukoonCompass.onCancel]. An Activity
+     * destroyed while the tab is still open never gets it — and a listener left
+     * registered with SensorManager keeps a reference to the Activity that
+     * created it, so the whole Activity leaks.
+     */
+    private var compass: SukoonCompass? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
+        val compassHandler = SukoonCompass(this)
+        compass = compassHandler
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, "sukoon/compass")
-            .setStreamHandler(SukoonCompass(this))
+            .setStreamHandler(compassHandler)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "sukoon/dnd")
             .setMethodCallHandler { call, result ->
@@ -115,6 +128,12 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         DndController.restoreIfLapsed(this)
+    }
+
+    override fun onDestroy() {
+        compass?.dispose()
+        compass = null
+        super.onDestroy()
     }
 
     private fun buildStatus(): Map<String, Any> {

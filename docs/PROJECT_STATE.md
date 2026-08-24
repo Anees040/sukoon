@@ -38,7 +38,7 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
 | Review-fix B | stuck-silent: restore alarms never armed | ✅ done (2026-08-24) · analyze 0 issues, 121 tests pass |
 | Review-fix C | real phone notifications + 30-day smart schedule | ✅ done (2026-08-24) · analyze 0 issues, 140 tests pass |
 | Review-fix D | professional compass (native rotation vector) | ✅ done (2026-08-24) · analyze 0 issues, 154 tests pass |
-| Review-fix E | polish sweep + final green gate | ⬜ pending |
+| Review-fix E | whole-app bug sweep + final green gate | ✅ done (2026-08-24) · analyze 0 issues, 191 tests pass |
 
 ## Decision log (v0 deviations from Master Plan — intentional)
 
@@ -718,6 +718,175 @@ this wave was scoped to responsiveness.
 A wave that made the app **smaller**: dropping `sensors_plus` (and its two
 plugin packages) more than paid for the new Kotlin file, and
 compass_service.dart lost more Dart than heading_smoother.dart added.
+
+### Review-fix E · 2026-08-24 — whole-app sweep: two silent tracker-corruption bugs, a leak, and the per-second rebuild
+
+**Reported:** "you have to go thoroughly on whole app to fix the bugs. and don't
+mess up with UI. UI is good. just fix bugs. and add things that are necessary…
+if you think other things are not up to the mark you can also fix them just
+don't mess up please. at the end run flutter analyze and test they should show
+all green."
+
+A read-everything pass over `lib/` and the Kotlin sources. **Zero visual changes
+were made** — no widget added or removed, no size, spacing, colour or token
+touched. Everything below is either state coherence, lifecycle, or waste.
+
+**Root causes.**
+
+1. **The tracker wrote taps into yesterday's row.** `_selected` and
+   `_visibleMonth` were initialised from `DateTime.now()` in their *field
+   declarations* and never revisited. The tracker lives in the shell's
+   `IndexedStack`, so its `State` is built once and lives as long as the process:
+   leave the app open overnight — or just locked, which is the normal case — and
+   the next tap on "Fajr" recorded Fajr **for the previous day**, silently
+   corrupting the ledger this whole engagement is about. Nothing in the UI
+   suggested anything was wrong; the heatmap simply kept a stale "today".
+2. **The month chevrons desynchronised the selection from the loaded month.**
+   `_shiftMonth` mutated `_visibleMonth` and reloaded `_monthLogs`, but left
+   `_selected` pointing at a day in the month it had just left. The check-off
+   card reads its statuses out of `_monthLogs[dateKey(_selected)]` — which now
+   returned `null` for every prayer. So all five rendered as *unlogged*, and a
+   tap computed `PrayerStatus.nextInCycle(null, …)`, **overwriting a real
+   `prayed`/`jamaat`/`missed` with the first state of the cycle**. Two chevron
+   taps and a stray tap was enough to lose a logged day.
+3. **The home screen recomputed the solar tables once a second.**
+   `Timer.periodic(1s, …)` called `setState` on the whole screen, rebuilding a
+   `ListView` with nine `Switch`es, the animated hero and the permission banner —
+   and, because `build` calls `PrayerService.next` and `range`, running roughly
+   three full `PrayerTimes` computations **per second**, forever, including while
+   backgrounded (the timer was never paused).
+4. **`SukoonCompass` could outlive its Activity.** `MainActivity` constructed it
+   inline as the argument to `setStreamHandler` and kept no reference, so on an
+   Activity destroy that happened while the qibla tab was still streaming, the
+   registered `SensorEventListener` had no path to `unregisterListener` — a
+   sensor callback holding a dead Activity.
+5. **A hardcoded user-facing string.** `formatCountdown` built `'1h 12m'` /
+   `'12m 05s'` in Dart. CLAUDE.md is explicit that hardcoded UI strings are a
+   bug, and these were the largest text on the home screen — untranslated in
+   Urdu.
+6. **The `minutesPerQaza` slider still had the pattern the jamat slider was
+   fixed for.** `onChanged` did `await Prefs.set…()` before `setState`, i.e. a
+   platform-channel round-trip inserted into every drag frame (fixed for the
+   jamat sliders in `67c8940`/`2285b91`, missed here).
+7. **Dead code in `DndController`.** `showNightLogNotification` was unreferenced
+   after Review-fix C routed night nudges through `ReminderReceiver`.
+
+**Fix.**
+
+- lib/prayer/prayer_service.dart: `forDay` memoised behind an insertion-ordered
+  `LinkedHashMap` with FIFO eviction at 96 entries (~two months at one place).
+  Prayer times are a pure function of (date, place, method, madhab), so this is
+  a straight deletion of repeated work — and every caller asks for the same days
+  over and over: home (per second), tracker (a month per chevron),
+  `schedule_sync` (30 days per resume), `auto_miss_service` (up to 61 on
+  catch-up), settings, city detail. **The day's `timeZoneOffset` is part of the
+  key on purpose:** adhan returns wall-clock `DateTime`s, so the same date under
+  a different timezone or across a DST change is a genuinely different answer,
+  and a cached one would be silently an hour out. FIFO rather than LRU because
+  callers walk days in sequence, so the oldest entry really is the least useful
+  and no re-insert-on-hit is needed.
+- lib/features/home/home_screen.dart: the countdown now reads a
+  `ValueNotifier<DateTime>` through a `ValueListenableBuilder`, so the
+  once-a-second repaint is the one `Text` that actually changes. A full
+  `setState` fires only when the tracked `_nextAt` passes — the one moment the
+  next prayer, its time and the auto-silence line all change together. The
+  ticker is cancelled on pause and restarted on resume: nothing is on screen to
+  count down to while backgrounded.
+- lib/features/tracker/day_selection.dart (new, pure): the two date rules, out
+  of the widget so they are directly testable — `dayInMonth` (keep the day
+  number, clamp to the new month's length, never return a future day, so
+  walking away and back comes home to today) and `rollToToday` (move a selection
+  that was sitting on the old "today"; leave a deliberately chosen older day
+  exactly where the user put it).
+- lib/features/tracker/tracker_screen.dart: a `_todayAnchor` field records the
+  day the screen last anchored to; `_rollDayIfNeeded()` runs on resume and
+  delegates to `rollToToday`. `_shiftMonth(delta)` replaces the two duplicated
+  chevron bodies and moves `_selected` with the month via `dayInMonth`. The roll
+  is deliberately scoped to **resume only** — not `build`, not `_reload` —
+  because rolling mid-tap would write the new day's row against a prayer-time
+  label computed for the old one, and in real use a screen-lock always produces
+  a resume.
+- lib/core/dates.dart: `firstOfMonth` and `daysInMonth` added (the latter via
+  `DateTime(y, m + 1, 0).day`, which handles leap Februarys with no table);
+  heatmap.dart's duplicate local copy of that arithmetic now calls the shared
+  helper.
+- lib/core/l10n_ext.dart + both ARBs: `formatCountdown` goes through
+  AppLocalizations. Five new keys in EN and UR — `countdownHoursMinutes`,
+  `countdownMinutesSeconds`, `countdownNow`, `minutesShort`, `minutesShortPlus`.
+  The countdown placeholders are typed `String` so intl does not run a
+  `NumberFormat` over them and eat the zero padding. Digits stay Latin in Urdu,
+  matching `formatTime`. The `+Nm` slider column is a fixed 44 px, so the Urdu
+  abbreviation is the single character `م` — **nothing reflows**. Three keys
+  carry `TODO-URDU-REVIEW` in their `@description` (the plural گھنٹے vs گھنٹہ,
+  the one-letter abbreviation, and RTL sign placement) for Muhammad to settle.
+- lib/features/settings/settings_screen.dart: `minutesPerQaza` gets the
+  smooth-drag pattern (the pref cache updates synchronously, so awaiting the
+  disk write before repainting only added a round-trip per frame); both slider
+  labels localised; stray trailing whitespace removed.
+- android/…/MainActivity.kt + SukoonCompass.kt: the handler is held in a field,
+  and `onDestroy` calls a new `dispose()` (which just re-enters `onCancel` —
+  unregistering twice is harmless).
+- android/…/DndController.kt: dead `showNightLogNotification` deleted.
+  `NOTIF_ID_NIGHT_LOG` is still live via PrayerAlarmScheduler and was left
+  alone.
+
+**Tests: 154 → 191.** `flutter analyze`: 0 issues. Kotlin compiles (verified by
+the release AAB build — `flutter analyze` never sees Kotlin).
+- test/day_selection_test.dart (new, 16 tests): the leap/December-wrap edges of
+  the new date helpers; `dayInMonth` clamping Jan 31 → Feb 28/29, never landing
+  in the future, keeping an earlier day, and a loop asserting the result is
+  *always* inside the month it was asked for; `rollToToday` doing nothing on the
+  same day, moving both selection and heatmap across month and year boundaries,
+  leaving a deliberately chosen older day alone, and never mistaking a time
+  component for a new day.
+- test/prayer_service_cache_test.dart (new, 11 tests): identity on a repeat ask;
+  a memoised day matching a freshly computed one; the time of day not affecting
+  the key (the home screen's per-second `DateTime.now()` must land on one
+  entry); every input that changes the answer changing the key — with two tests
+  proving the inputs genuinely matter (madhab moves Asr and only Asr; a
+  different city moves Fajr), so the key is not over-specified for nothing;
+  bounded growth under 200 sequential days with the newest kept and the oldest
+  evicted-then-recomputed-identically; a 30-day `range` being all hits the
+  second time; `range` crossing a month end; and `next` crossing midnight to
+  tomorrow's Fajr.
+- test/l10n_ext_test.dart (new, 10 tests): both countdown forms, the surviving
+  zero padding, minute/second rollover at 59→60, and `Duration.zero`, sub-second
+  and negative durations all reading as "now" — the hero ticks once a second and
+  can land a hair past the adhan before the rebuild, so a negative countdown
+  must never render. Plus Urdu translated with Latin digits, and the Urdu
+  `minutesShort`/`minutesShortPlus` asserted short enough for the 44 px column.
+
+One of these caught my own error rather than the app's: the first draft expected
+`dayInMonth` to clamp Feb 2028 to the 29th, forgetting 2028 is in the *future*
+and the never-a-future-day rule fires first. The rule was right; the expectation
+was wrong. Nothing was weakened or skipped — all 191 pass.
+
+**Deliberately not changed.** `PrayerAlarmScheduler.cancelScheduledAlarms`
+rebuilds ~200 `PendingIntent`s per `scheduleAll` — correct, just chatty, and
+touching it risks the alarm identity that Review-fix B depends on.
+`settingsReminderTime` is reused as the label for both the night-log and
+qaza-reminder time rows; harmless, and changing it is a copy decision for V-5.
+CLAUDE.md still describes the palette as "Ember Night" (#FF8A4C / lime #D3F158)
+while the live theme is "Sukoon Gold" (`accent` #EDB24E, `goldDeep` #C78225) —
+worth reconciling in the doc, but the rule that matters (colours come from
+theme.dart tokens, never literals in feature code) holds, and repainting the app
+would be exactly the "mess up with UI" that was ruled out.
+
+**Size after Review-fix E.** Same arm64-only command:
+
+| Slice | Review-fix D | Review-fix E | Δ |
+|---|---|---|---|
+| **app-release.aab total** | **18.96 MB** | **18.96 MB** | **—** |
+| ├ base/lib (native, arm64) | 8 MB | 8 MB | — |
+| ├ base/dex | 557 KB | 557 KB | — |
+| ├ base/assets | 673 KB | 673 KB | — |
+| ├ base/res | 3 MB | 3 MB | — |
+| └ package:sukoon (our Dart) | 282 KB | 288 KB | +6 KB |
+
+Flat at 19,878,651 bytes. The +6 KB of our Dart is the five new ARB messages ×
+two locales plus `day_selection.dart`; it does not move the total at MB
+resolution. **7.6 MB under the 25 MB cap.**
+
 
 
 

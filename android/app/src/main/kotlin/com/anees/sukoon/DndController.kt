@@ -311,11 +311,6 @@ object DndController {
         notifySafe(ctx, NOTIF_ID_LOG_BASE + idx, n)
     }
 
-    /** Nightly "log today's namaz" nudge — opens the app, no quick actions. */
-    fun showNightLogNotification(ctx: Context, title: String, body: String) {
-        showReminderNotification(ctx, title, body, NOTIF_ID_NIGHT_LOG)
-    }
-
     /**
      * Replaces a log card with a "Saved ✓" line instead of dismissing it, so the
      * tap visibly did something. [NotificationCompat.setOnlyAlertOnce] keeps this

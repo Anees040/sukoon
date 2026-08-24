@@ -29,26 +29,64 @@ class _HomeScreenState extends State<HomeScreen>
   Timer? _ticker;
   DndStatus _status = DndStatus.unknown;
 
+  /// The clock the hero countdown reads.
+  ///
+  /// Ticking a notifier instead of calling setState keeps the once-a-second
+  /// rebuild down to the one Text that actually changes. setState here rebuilt
+  /// the entire list — nine Switches, the animated hero, the permission banner
+  /// — and recomputed three days of solar math, sixty times a minute.
+  final ValueNotifier<DateTime> _now = ValueNotifier(DateTime.now());
+
+  /// The countdown target currently on screen. When it passes we *do* need a
+  /// full rebuild: the next prayer, its time and the auto-silence line all
+  /// change together.
+  DateTime? _nextAt;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
+    _startTicker();
     _refreshStatus();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _ticker?.cancel();
+    _stopTicker();
+    _now.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refreshStatus();
+    if (state == AppLifecycleState.resumed) {
+      _startTicker();
+      _tick();
+      _refreshStatus();
+    } else {
+      // Nothing is on screen to count down to while we are backgrounded.
+      _stopTicker();
+    }
+  }
+
+  void _startTicker() {
+    _ticker ??= Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+  }
+
+  void _stopTicker() {
+    _ticker?.cancel();
+    _ticker = null;
+  }
+
+  void _tick() {
+    if (!mounted) return;
+    final now = DateTime.now();
+    _now.value = now;
+    final target = _nextAt;
+    // The adhan just went. Recompute the whole card once, then go back to
+    // ticking one Text.
+    if (target != null && !now.isBefore(target)) setState(() {});
   }
 
   Future<void> _refreshStatus() async {
@@ -129,6 +167,9 @@ class _HomeScreenState extends State<HomeScreen>
       method: Prefs.method,
       madhab: Prefs.madhab,
     );
+    // What _tick() watches for, so it knows when a cheap tick is no longer
+    // enough. Derived from this build's inputs; it never triggers one.
+    _nextAt = next.time;
     final silencedNow = _status.sessionActive && _status.sessionEndMillis > 0;
 
     return SafeArea(
@@ -178,9 +219,15 @@ class _HomeScreenState extends State<HomeScreen>
                   ],
                 ),
                 const SizedBox(height: 4),
-                Text(formatCountdown(next.time.difference(now)),
+                // The only thing on this screen that changes every second.
+                ValueListenableBuilder<DateTime>(
+                  valueListenable: _now,
+                  builder: (context, tick, _) => Text(
+                    formatCountdown(l10n, next.time.difference(tick)),
                     style: t.titleMedium
-                        ?.copyWith(color: SukoonColors.textSecondary)),
+                        ?.copyWith(color: SukoonColors.textSecondary),
+                  ),
+                ),
                 const SizedBox(height: 12),
                 if (silencedNow)
                   Row(

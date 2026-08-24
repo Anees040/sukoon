@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:adhan/adhan.dart';
 
 import 'package:sukoon/constants.dart';
@@ -68,13 +70,26 @@ class PrayerService {
     required String method,
     required String madhab,
   }) {
+    // Local midnight — the only part of [day] the solar math reads, and the
+    // value DayTimes.day carries.
+    final midnight = DateTime(day.year, day.month, day.day);
+    // The UTC offset is part of the key on purpose: adhan hands back wall-clock
+    // DateTimes, so the same date under a different timezone (or across a DST
+    // change) is a genuinely different answer — a cached one would be silently
+    // an hour out.
+    final key = '${midnight.year}-${midnight.month}-${midnight.day}'
+        '@${midnight.timeZoneOffset.inMinutes}'
+        '|$lat|$lng|$method|$madhab';
+    final hit = _cache[key];
+    if (hit != null) return hit;
+
     final t = PrayerTimes(
       Coordinates(lat, lng),
-      DateComponents.from(day),
+      DateComponents.from(midnight),
       params(method: method, madhab: madhab),
     );
-    return DayTimes(
-      day: DateTime(day.year, day.month, day.day),
+    final out = DayTimes(
+      day: midnight,
       fajr: t.fajr,
       sunrise: t.sunrise,
       zuhr: t.dhuhr,
@@ -82,7 +97,37 @@ class PrayerService {
       maghrib: t.maghrib,
       isha: t.isha,
     );
+
+    if (_cache.length >= _cacheLimit) _cache.remove(_cache.keys.first);
+    _cache[key] = out;
+    return out;
   }
+
+  /// Memoised [forDay] results.
+  ///
+  /// Prayer times are a pure function of (date, place, method, madhab), so
+  /// recomputing them is pure waste — and every caller asks for the same days
+  /// repeatedly: the home screen rebuilds once a second, the tracker loads a
+  /// whole month per chevron tap, the scheduler walks 30 days on every resume
+  /// and the auto-miss sweep can walk 61. A miss is a full solar computation;
+  /// a hit is a map lookup.
+  ///
+  /// Insertion-ordered with FIFO eviction. Callers walk days in sequence, so
+  /// the oldest entry really is the least useful, and FIFO skips the re-insert
+  /// an LRU would need on every hit.
+  static final LinkedHashMap<String, DayTimes> _cache =
+      LinkedHashMap<String, DayTimes>();
+
+  /// Two months of days at one location, at roughly 150 bytes an entry.
+  static const int _cacheLimit = 96;
+
+  /// Empties the memo. Only tests need this — the key already covers everything
+  /// the result depends on, including the day's UTC offset, so a settings or
+  /// timezone change invalidates itself.
+  static void clearCache() => _cache.clear();
+
+  /// Number of memoised days — for tests and diagnostics.
+  static int get cachedDays => _cache.length;
 
   /// Window-end map for [today], given [tomorrow] (Isha runs to next Fajr).
   /// Kept here so callers never have to remember the Fajr→sunrise rule.

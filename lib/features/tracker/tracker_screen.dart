@@ -8,6 +8,7 @@ import 'package:sukoon/core/prefs.dart';
 import 'package:sukoon/data/auto_miss_service.dart';
 import 'package:sukoon/data/prayer_log_repository.dart';
 import 'package:sukoon/features/common/widgets.dart';
+import 'package:sukoon/features/tracker/day_selection.dart';
 import 'package:sukoon/features/tracker/heatmap.dart';
 import 'package:sukoon/features/tracker/streak.dart';
 import 'package:sukoon/l10n/gen/app_localizations.dart';
@@ -24,8 +25,15 @@ class TrackerScreen extends StatefulWidget {
 
 class _TrackerScreenState extends State<TrackerScreen>
     with WidgetsBindingObserver {
-  DateTime _selected = DateTime.now();
-  DateTime _visibleMonth = DateTime.now(); // month shown in heatmap
+  /// The date that was "today" when this screen last re-anchored itself. The
+  /// tab is built once and lives inside an IndexedStack, so it can outlive
+  /// midnight — see [_rollDayIfNeeded].
+  DateTime _todayAnchor = dateOnly(DateTime.now());
+
+  /// Always date-only, and always inside [_visibleMonth]: the check-off card
+  /// reads this day out of [_monthLogs], which only ever holds one month.
+  DateTime _selected = dateOnly(DateTime.now());
+  DateTime _visibleMonth = firstOfMonth(DateTime.now()); // shown in heatmap
 
   Map<String, Map<String, String>> _monthLogs = {};
   Set<String> _monthPeriods = {};
@@ -52,7 +60,61 @@ class _TrackerScreenState extends State<TrackerScreen>
     // The tab lives inside an IndexedStack, so it is never rebuilt from
     // scratch. Windows close while the app is backgrounded — re-sweep so what
     // is on screen is not a stale snapshot from hours ago.
-    if (state == AppLifecycleState.resumed && mounted) _sweepThenReload();
+    if (state == AppLifecycleState.resumed && mounted) {
+      _rollDayIfNeeded();
+      _sweepThenReload();
+    }
+  }
+
+  /// Re-anchors the screen to the real "today".
+  ///
+  /// [_selected] was set from `DateTime.now()` when the tab was first built, and
+  /// this State survives for the life of the app. Cross midnight with it still
+  /// pointing at yesterday and the check-off card writes a tap into yesterday's
+  /// row, while the heatmap outlines yesterday as the selection.
+  ///
+  /// Resume is the trigger: the screen locking is what ends a real overnight
+  /// session, and there is no timer on this screen. The rule itself lives in
+  /// [rollToToday].
+  void _rollDayIfNeeded() {
+    final today = dateOnly(DateTime.now());
+    final roll = rollToToday(
+      anchor: _todayAnchor,
+      selected: _selected,
+      visibleMonth: _visibleMonth,
+      today: today,
+    );
+    _todayAnchor = today;
+    if (roll == null) return;
+    setState(() {
+      _selected = roll.selected;
+      if (roll.visibleMonth != _visibleMonth) {
+        _visibleMonth = roll.visibleMonth;
+        // The loaded month is the wrong one now; spin rather than paint an
+        // empty heatmap until _reload lands.
+        _loading = true;
+      }
+    });
+  }
+
+  /// Moves the heatmap [delta] months and keeps [_selected] inside it.
+  ///
+  /// The check-off card reads `_monthLogs[dateKey(_selected)]` and [_monthLogs]
+  /// only ever holds the visible month. Leaving the selection behind in another
+  /// month made every prayer render as unlogged — and worse, a tap then read its
+  /// current status as null and overwrote the real one.
+  void _shiftMonth(int delta) {
+    final target = DateTime(_visibleMonth.year, _visibleMonth.month + delta, 1);
+    setState(() {
+      _visibleMonth = target;
+      _selected = dayInMonth(
+        month: target,
+        day: _selected.day,
+        today: DateTime.now(),
+      );
+      _loading = true;
+    });
+    _reload();
   }
 
   String get _monthPrefix =>
@@ -336,14 +398,7 @@ class _TrackerScreenState extends State<TrackerScreen>
                   children: [
                     IconButton(
                       icon: const Icon(Icons.chevron_left),
-                      onPressed: () {
-                        setState(() {
-                          _visibleMonth = DateTime(_visibleMonth.year,
-                              _visibleMonth.month - 1, 1);
-                          _loading = true;
-                        });
-                        _reload();
-                      },
+                      onPressed: () => _shiftMonth(-1),
                     ),
                     Expanded(
                       child: Text(
@@ -357,16 +412,7 @@ class _TrackerScreenState extends State<TrackerScreen>
                       onPressed: _visibleMonth.year == today.year &&
                               _visibleMonth.month == today.month
                           ? null
-                          : () {
-                              setState(() {
-                                _visibleMonth = DateTime(
-                                    _visibleMonth.year,
-                                    _visibleMonth.month + 1,
-                                    1);
-                                _loading = true;
-                              });
-                              _reload();
-                            },
+                          : () => _shiftMonth(1),
                     ),
                   ],
                 ),

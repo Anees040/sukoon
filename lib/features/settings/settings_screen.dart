@@ -94,7 +94,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     method: Prefs.method,
                     madhab: Prefs.madhab,
                   ).first.toMap();
-                  
+
                   return Column(
                     children: [
                       for (final prayer in PrayerKeys.five) ...[
@@ -111,7 +111,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 min: 0,
                                 max: 90,
                                 divisions: 18,
-                                label: '${Prefs.jamatOffset(prayer, today[prayer]!)}m',
+                                label: l10n.minutesShort(
+                                    Prefs.jamatOffset(prayer, today[prayer]!)),
                                 onChanged: (v) {
                                   Prefs.setJamatOffset(prayer, v.round());
                                   setState(() {});
@@ -124,7 +125,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             SizedBox(
                               width: 44,
                               child: Text(
-                                  '+${Prefs.jamatOffset(prayer, today[prayer]!)}m',
+                                  l10n.minutesShortPlus(
+                                      Prefs.jamatOffset(prayer, today[prayer]!)),
                                   style: t.labelMedium?.copyWith(
                                       color: SukoonColors.accent),
                                   textAlign: TextAlign.end),
@@ -423,9 +425,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   min: 3,
                   max: 10,
                   divisions: 7,
-                  onChanged: (v) async {
-                    await Prefs.setMinutesPerQaza(v.round());
-                    if (mounted) setState(() {});
+                  label: l10n.minutesShort(Prefs.minutesPerQaza),
+                  // Same shape as the jamat sliders: the pref cache updates
+                  // synchronously, so awaiting the disk write before repainting
+                  // only added a channel round-trip to every drag frame.
+                  onChanged: (v) {
+                    Prefs.setMinutesPerQaza(v.round());
+                    setState(() {});
                   },
                 ),
               ],

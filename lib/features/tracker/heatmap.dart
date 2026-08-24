@@ -42,7 +42,7 @@ class MonthHeatmap extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
-    final daysInMonth = DateTime(year, month + 1, 0).day;
+    final dayCount = daysInMonth(DateTime(year, month, 1));
     final todayOnly = dateOnly(today);
 
     return GridView.builder(
@@ -53,7 +53,7 @@ class MonthHeatmap extends StatelessWidget {
         mainAxisSpacing: 6,
         crossAxisSpacing: 6,
       ),
-      itemCount: daysInMonth,
+      itemCount: dayCount,
       itemBuilder: (context, i) {
         final day = DateTime(year, month, i + 1);
         final key = dateKey(day);

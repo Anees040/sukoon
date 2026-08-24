@@ -29,12 +29,16 @@ String formatShortDate(String localeName, DateTime d) =>
 String formatDateWithYear(String localeName, DateTime d) =>
     DateFormat.yMMMEd(localeName).format(d);
 
-/// Countdown like "1h 12m" / "12m 05s".
-String formatCountdown(Duration d) {
-  if (d.isNegative) return '0m';
+/// Countdown like "1h 12m" / "12m 05s". The unit letters are whole words in
+/// Urdu, so they come from the ARBs rather than the format string. Digits stay
+/// Latin, matching [formatTime].
+String formatCountdown(AppLocalizations l10n, Duration d) {
+  if (d.isNegative || d.inSeconds == 0) return l10n.countdownNow;
   final h = d.inHours;
   final m = d.inMinutes % 60;
   final s = d.inSeconds % 60;
-  if (h > 0) return '${h}h ${m.toString().padLeft(2, '0')}m';
-  return '${m}m ${s.toString().padLeft(2, '0')}s';
+  if (h > 0) {
+    return l10n.countdownHoursMinutes('$h', m.toString().padLeft(2, '0'));
+  }
+  return l10n.countdownMinutesSeconds('$m', s.toString().padLeft(2, '0'));
 }

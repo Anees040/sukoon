@@ -125,6 +125,15 @@ class SukoonCompass(private val ctx: Context) :
         sink = null
     }
 
+    /**
+     * Activity-destroy path. [onCancel] covers the normal case — Dart closing
+     * the stream when the tab goes offscreen — but an Activity destroyed while
+     * the qibla tab is still open never reaches it, and SensorManager holds a
+     * registered listener (and through it this Activity) indefinitely.
+     * Unregistering twice is harmless.
+     */
+    fun dispose() = onCancel(null)
+
     override fun onAccuracyChanged(sensor: Sensor?, value: Int) {
         // The fused sensor inherits the magnetometer's accuracy, so this is the
         // signal that drives the calibrate hint either way.
