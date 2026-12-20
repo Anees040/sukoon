@@ -3,6 +3,11 @@ package com.anees.sukoon
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
+
+private const val TAG = "SukoonAlarm"
+private const val ACTION_EXACT_ALARM_PERMISSION =
+    "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED"
 
 /**
  * All five receivers. Pure Kotlin — they must never spin up a Flutter
@@ -16,13 +21,28 @@ class PrayerAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
         val end = intent.getLongExtra("end", -1L)
-        if (end <= System.currentTimeMillis()) {
+        val now = System.currentTimeMillis()
+        if (end <= now) {
             // Fired too late to be worth silencing (Doze, OEM alarm cull). Take
             // the chance to check nothing was left silenced.
+            Log.w(
+                TAG,
+                "prayer alarm late: ${intent.getStringExtra("prayer")} lateBy=${now - end}ms",
+            )
             DndController.restoreIfLapsed(ctx)
             return
         }
-        if (!DndController.enableSilenceUntil(ctx, end)) return
+        if (!DndController.enableSilenceUntil(ctx, end)) {
+            Log.w(
+                TAG,
+                "prayer alarm could not silence ${intent.getStringExtra("prayer")}; DND access missing?",
+            )
+            return
+        }
+        Log.i(
+            TAG,
+            "prayer alarm silenced ${intent.getStringExtra("prayer")} until=$end",
+        )
         if (intent.getBooleanExtra("notif", true)) {
             DndController.showSilenceNotification(
                 ctx,
@@ -127,12 +147,32 @@ class ReminderReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED &&
-            action != Intent.ACTION_MY_PACKAGE_REPLACED &&
-            action != "android.intent.action.QUICKBOOT_POWERON"
+        if (action == Intent.ACTION_BOOT_COMPLETED ||
+            action == "android.intent.action.QUICKBOOT_POWERON"
         ) {
+            // A reboot wipes AlarmManager and usually resets DND to ALL.
+            PrayerAlarmScheduler.rescheduleAfterBoot(
+                context.applicationContext,
+                catchUp = true,
+                forceRestore = true,
+            )
+            DndController.reapplySilenceIfActive(context.applicationContext)
             return
         }
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            PrayerAlarmScheduler.rescheduleAfterBoot(context.applicationContext)
+        }
+    }
+}
+
+/**
+ * Android 12+ broadcasts this when the user grants "Alarms & reminders".
+ * Re-arm immediately so the next silence becomes exact without reopening the app.
+ */
+class ExactAlarmPermissionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != ACTION_EXACT_ALARM_PERMISSION) return
+        Log.i(TAG, "exact alarm permission granted; re-arming")
         PrayerAlarmScheduler.rescheduleAfterBoot(context.applicationContext)
     }
 }
@@ -150,7 +190,10 @@ class TimezoneChangedReceiver : BroadcastReceiver() {
         ) {
             return
         }
-        PrayerAlarmScheduler.rescheduleAfterBoot(context.applicationContext)
+        PrayerAlarmScheduler.rescheduleAfterBoot(
+            context.applicationContext,
+            catchUp = true,
+        )
     }
 }
 

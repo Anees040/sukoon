@@ -14,6 +14,7 @@ import 'package:sukoon/l10n/gen/app_localizations.dart';
 import 'package:sukoon/native/alarms_channel.dart';
 import 'package:sukoon/native/dnd_channel.dart';
 import 'package:sukoon/native/schedule_sync.dart';
+import 'package:sukoon/prayer/jamat_offset.dart';
 import 'package:sukoon/prayer/prayer_service.dart';
 import 'package:sukoon/theme.dart';
 
@@ -84,9 +85,13 @@ class _HomeScreenState extends State<HomeScreen>
     final now = DateTime.now();
     _now.value = now;
     final target = _nextAt;
-    // The adhan just went. Recompute the whole card once, then go back to
-    // ticking one Text.
-    if (target != null && !now.isBefore(target)) setState(() {});
+    // A prayer time or the next silence window just passed. Recompute the
+    // whole card once and refresh native status, then go back to ticking one
+    // Text.
+    if (target != null && !now.isBefore(target)) {
+      setState(() {});
+      _refreshStatus();
+    }
   }
 
   Future<void> _refreshStatus() async {
@@ -167,9 +172,29 @@ class _HomeScreenState extends State<HomeScreen>
       method: Prefs.method,
       madhab: Prefs.madhab,
     );
+    final silenceDays = PrayerService.range(
+      from: now,
+      count: 2,
+      lat: Prefs.lat,
+      lng: Prefs.lng,
+      method: Prefs.method,
+      madhab: Prefs.madhab,
+    ).map((d) => d.toMap()).toList();
+    final nextSilence = Prefs.masterEnabled
+        ? nextSilenceTarget(
+            now: now,
+            days: silenceDays,
+            isEnabled: Prefs.prayerEnabled,
+            offsetFor: Prefs.jamatOffset,
+          )
+        : null;
     // What _tick() watches for, so it knows when a cheap tick is no longer
     // enough. Derived from this build's inputs; it never triggers one.
-    _nextAt = next.time;
+    // Watch the earlier of the next adhan and the next silence start — with a
+    // jamat delay the silence can be up to 50 minutes after the adhan.
+    _nextAt = (nextSilence != null && nextSilence.at.isBefore(next.time))
+        ? nextSilence.at
+        : next.time;
     final silencedNow = _status.sessionActive && _status.sessionEndMillis > 0;
 
     return SafeArea(
@@ -264,14 +289,13 @@ class _HomeScreenState extends State<HomeScreen>
                           onPressed: _endNow, child: Text(l10n.endNow)),
                     ],
                   )
-                else if (Prefs.masterEnabled &&
-                    Prefs.prayerEnabled(next.prayer))
+                else if (nextSilence != null)
                   Text(
-                    l10n.homeAutoSilenceAt(
-                        formatTime(l10n.localeName,
-                            next.time.add(Duration(
-                                minutes: Prefs.jamatOffset(next.prayer, next.time)))),
-                        Prefs.silenceMinutes),
+                    l10n.homeNextSilenceAt(
+                      prayerName(l10n, nextSilence.prayer),
+                      formatTime(l10n.localeName, nextSilence.at),
+                      Prefs.silenceMinutes,
+                    ),
                     style:
                         t.bodyMedium?.copyWith(color: SukoonColors.lime),
                   ),

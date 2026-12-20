@@ -307,7 +307,7 @@ class _PermissionSheetBodyState extends State<_PermissionSheetBody>
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
-    return Padding(
+    return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -331,6 +331,27 @@ class _PermissionSheetBodyState extends State<_PermissionSheetBody>
             await DndChannel.requestIgnoreBatteryOptimizations();
             await _refresh();
           }),
+          const SizedBox(height: 8),
+          Text(
+            l10n.permOemHint,
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: SukoonColors.textFaint),
+          ),
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton(
+              onPressed: () {
+                if (_channelsUnavailable) {
+                  _showAndroidOnlyNotice(context);
+                  return;
+                }
+                DndChannel.openAppSettings();
+              },
+              child: Text(l10n.permOpenAppSettings),
+            ),
+          ),
         ],
       ),
     );

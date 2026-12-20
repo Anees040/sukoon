@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 
@@ -47,6 +48,8 @@ object DndController {
 
     const val ACTION_END_NOW = "com.anees.sukoon.END_NOW"
 
+    private const val TAG = "SukoonDnd"
+
     private fun nm(ctx: Context): NotificationManager =
         ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -60,55 +63,82 @@ object DndController {
      *  window already passed or DND access is missing. */
     fun enableSilenceUntil(ctx: Context, endMillis: Long): Boolean {
         if (endMillis <= System.currentTimeMillis()) return false
-        if (!isPolicyAccessGranted(ctx)) return false
+        if (!isPolicyAccessGranted(ctx)) {
+            Log.w(TAG, "DND access missing; cannot silence until $endMillis")
+            return false
+        }
         val manager = nm(ctx)
 
-        if (!NativeState.sessionActive(ctx)) {
-            // Remember the user's filter — but never remember a filter we
-            // could have set ourselves, or a stuck total-silence state.
+        // An overlapping session may already end later; never shorten it.
+        val effectiveEnd = if (NativeState.sessionActive(ctx)) {
+            maxOf(endMillis, NativeState.sessionEnd(ctx))
+        } else {
+            // Remember the user's EXACT current filter (ALL, PRIORITY, ALARMS,
+            // TOTAL_SILENCE) so restore puts the phone back how we found it.
             val current = manager.currentInterruptionFilter
-            val safe = when (current) {
-                NotificationManager.INTERRUPTION_FILTER_PRIORITY -> current
-                else -> NotificationManager.INTERRUPTION_FILTER_ALL
+            val saved = if (current == NotificationManager.INTERRUPTION_FILTER_UNKNOWN) {
+                NotificationManager.INTERRUPTION_FILTER_ALL
+            } else {
+                current
             }
-            NativeState.setSavedFilter(ctx, safe)
+            NativeState.setSavedFilter(ctx, saved)
+            endMillis
         }
 
         return try {
             manager.setInterruptionFilter(
                 NotificationManager.INTERRUPTION_FILTER_ALARMS
             )
-            NativeState.setSession(ctx, true, endMillis)
+            NativeState.setSession(ctx, true, effectiveEnd)
             // Arm the undo in the same breath as the do. Every path that
             // silences the phone therefore has an alarm that un-silences it —
             // azan, Masjid Mode, a "+15m" re-silence, a direct Dart call.
-            PrayerAlarmScheduler.armSessionRestore(ctx, endMillis)
+            PrayerAlarmScheduler.armSessionRestore(ctx, effectiveEnd)
+            val applied = manager.currentInterruptionFilter ==
+                NotificationManager.INTERRUPTION_FILTER_ALARMS
+            Log.i(
+                TAG,
+                "silence ON until=$effectiveEnd saved=${NativeState.savedFilter(ctx)} applied=$applied",
+            )
             true
-        } catch (_: SecurityException) {
+        } catch (e: SecurityException) {
+            Log.w(TAG, "setInterruptionFilter denied", e)
             false
         }
     }
 
-    /** Put the ringer back how we found it. Idempotent. */
-    fun restoreRinger(ctx: Context) {
+    /**
+     * Put the ringer back how we found it. Idempotent.
+     *
+     * [force] is only for boot recovery, where the OS has already reset DND and
+     * the "current filter" guard cannot tell that from a manual change.
+     */
+    fun restoreRinger(ctx: Context, force: Boolean = false) {
         NotificationManagerCompat.from(ctx).cancel(NOTIF_ID_SILENCE)
         // Unconditional: a stale session-end alarm should never outlive the
         // session, and cancelling one that isn't there costs nothing.
         PrayerAlarmScheduler.cancelSessionRestore(ctx)
         if (!NativeState.sessionActive(ctx)) return
-        if (isPolicyAccessGranted(ctx)) {
-            val saved = NativeState.savedFilter(ctx)
-            val target = if (saved <= 0) {
-                NotificationManager.INTERRUPTION_FILTER_ALL
+        val saved = NativeState.savedFilter(ctx)
+        if (saved > 0 && isPolicyAccessGranted(ctx)) {
+            val manager = nm(ctx)
+            val current = manager.currentInterruptionFilter
+            // Only undo our own ALARMS filter. If the user or the system changed
+            // DND mid-session, respect that choice instead of clobbering it.
+            if (force || current == NotificationManager.INTERRUPTION_FILTER_ALARMS) {
+                try {
+                    manager.setInterruptionFilter(saved)
+                    Log.i(TAG, "silence OFF -> filter=$saved (was=$current)")
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "restore denied", e)
+                }
             } else {
-                saved
+                Log.i(TAG, "silence OFF -> kept filter=$current (saved=$saved)")
             }
-            try {
-                nm(ctx).setInterruptionFilter(target)
-            } catch (_: SecurityException) {
-                // Access revoked mid-session; drop the session anyway.
-            }
+        } else {
+            Log.i(TAG, "silence OFF -> nothing to restore (saved=$saved)")
         }
+        NativeState.setSavedFilter(ctx, -1)
         NativeState.setSession(ctx, false, -1L)
     }
 
@@ -131,9 +161,40 @@ object DndController {
         restoreRinger(ctx)
     }
 
+    /**
+     * Boot-time heal: a reboot can reset DND to ALL while our session is still
+     * inside its window. Re-apply ALARMS and re-arm the restore alarm.
+     */
+    fun reapplySilenceIfActive(ctx: Context) {
+        if (!NativeState.sessionActive(ctx)) return
+        val end = NativeState.sessionEnd(ctx)
+        if (end <= System.currentTimeMillis()) {
+            restoreRinger(ctx, force = true)
+            return
+        }
+        if (!isPolicyAccessGranted(ctx)) {
+            Log.w(TAG, "boot reapply skipped: DND access missing")
+            return
+        }
+        val manager = nm(ctx)
+        if (manager.currentInterruptionFilter !=
+            NotificationManager.INTERRUPTION_FILTER_ALARMS
+        ) {
+            try {
+                manager.setInterruptionFilter(
+                    NotificationManager.INTERRUPTION_FILTER_ALARMS
+                )
+                Log.i(TAG, "boot reapply -> ALARMS until $end")
+            } catch (e: SecurityException) {
+                Log.w(TAG, "boot reapply denied", e)
+            }
+        }
+        PrayerAlarmScheduler.armSessionRestore(ctx, end)
+    }
+
     // ---- notifications ----
 
-    private fun ensureChannels(ctx: Context) {
+    fun ensureChannels(ctx: Context) {
         if (Build.VERSION.SDK_INT < 26) return
         val manager = nm(ctx)
         manager.createNotificationChannel(
@@ -160,11 +221,17 @@ object DndController {
     }
 
     private fun notifySafe(ctx: Context, id: Int, n: android.app.Notification) {
+        ensureChannels(ctx)
+        val compat = NotificationManagerCompat.from(ctx)
+        if (!compat.areNotificationsEnabled()) {
+            Log.w(TAG, "notification $id dropped: notifications disabled")
+            return
+        }
         try {
-            val compat = NotificationManagerCompat.from(ctx)
-            if (compat.areNotificationsEnabled()) compat.notify(id, n)
-        } catch (_: SecurityException) {
-            // POST_NOTIFICATIONS denied on 13+ — silence still works.
+            compat.notify(id, n)
+            Log.i(TAG, "notification $id posted")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "notification $id denied", e)
         }
     }
 
@@ -193,7 +260,7 @@ object DndController {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = NotificationCompat.Builder(ctx, CHANNEL_SILENCE)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_sukoon)
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)
@@ -241,11 +308,12 @@ object DndController {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val n = NotificationCompat.Builder(ctx, CHANNEL_REMINDERS)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_sukoon)
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
             .setContentIntent(openPi)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .build()
         notifySafe(ctx, id, n)
     }
@@ -300,11 +368,12 @@ object DndController {
         )
 
         val n = NotificationCompat.Builder(ctx, CHANNEL_LOG)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_sukoon)
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
             .setContentIntent(openPi)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .addAction(0, prayedLabel, quickPi(base, "prayed"))
             .addAction(0, jamaatLabel, quickPi(base + 1, "jamaat"))
             .build()
@@ -321,7 +390,7 @@ object DndController {
         if (idx < 0) return
         ensureChannels(ctx)
         val n = NotificationCompat.Builder(ctx, CHANNEL_LOG)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_sukoon)
             .setContentTitle(title)
             .setContentText(savedLabel)
             .setOnlyAlertOnce(true)

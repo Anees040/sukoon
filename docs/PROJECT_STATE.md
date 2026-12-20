@@ -39,6 +39,7 @@ Expect real compile/analyze errors in V-1. That is normal and planned.
 | Review-fix C | real phone notifications + 30-day smart schedule | ✅ done (2026-08-24) · analyze 0 issues, 140 tests pass |
 | Review-fix D | professional compass (native rotation vector) | ✅ done (2026-08-24) · analyze 0 issues, 154 tests pass |
 | Review-fix E | whole-app bug sweep + final green gate | ✅ done (2026-08-24) · analyze 0 issues, 191 tests pass |
+| Review-fix F | auto-silent + notification reliability (Android 12+/OEM) | ✅ done (2026-12-16) · analyze 0 issues, 197 tests pass, debug APK builds |
 
 ## Decision log (v0 deviations from Master Plan — intentional)
 
@@ -886,6 +887,85 @@ would be exactly the "mess up with UI" that was ruled out.
 Flat at 19,878,651 bytes. The +6 KB of our Dart is the five new ARB messages ×
 two locales plus `day_selection.dart`; it does not move the total at MB
 resolution. **7.6 MB under the 25 MB cap.**
+
+### Review-fix F · 2026-12-16 — auto-silent + prayer notifications that survive real phones
+
+**Why silence worked only sometimes.** Three independent failure modes stacked:
+
+1. **No exact-alarm access.** Android 12+ (especially 14+) denies
+   `SCHEDULE_EXACT_ALARM` by default, and it can be revoked after an update.
+   `exactOrBest()` silently fell back to `setAndAllowWhileIdle`, which Doze and
+   OEM battery managers delay or batch — hence "sometimes it works, mostly not".
+   Nothing re-armed exact alarms when the user granted permission later.
+2. **DND save/restore lost the user's real filter.** `enableSilenceUntil` saved
+   only `PRIORITY` and mapped everything else to `ALL`, so a user who had
+   `ALARMS` or `TOTAL_SILENCE` before a prayer got the wrong filter back.
+   `restoreRinger` could also overwrite a DND change made mid-session.
+3. **Boot/time recovery gaps.** A reboot resets DND to `ALL`, but an active
+   session was only re-armed, never re-applied. Booting inside a prayer window
+   missed the rest of that window. Time/timezone changes did not catch up.
+
+**Why notifications did not appear.** `POST_NOTIFICATIONS` was not part of
+`DndStatus.coreGranted`, so the UI could claim permissions were complete while
+Android 13+ silently blocked every card. `requestPostNotifications()` launched
+the system dialog without waiting for `onRequestPermissionsResult`, so callers
+refreshed immediately and saw stale state; permanent denial had no route to
+system settings. `notifySafe()` dropped notifications with no log when disabled.
+The small icon was the full-colour launcher mipmap, which Android renders as a
+white blob or refuses. Log nudges, the nightly log card and the qaza reminder
+were all armed with inexact alarms.
+
+**Also: jamat timing looked like lateness.** Auto-silence intentionally fires at
+*jamat* time (defaults: Fajr +50m, Maghrib +5m, Asr next 15-min mark, Zuhr/Isha
+next 30-min mark). Home showed the next *adhan*, so between adhan and jamat the
+hero could jump to the following prayer and hide the imminent silence.
+
+**Fix.**
+- `android/.../DndController.kt`: save and restore the exact interruption
+  filter (`ALL`/`PRIORITY`/`ALARMS`/`TOTAL_SILENCE`), never shorten an
+  overlapping session, and only restore when the current filter is still our
+  `ALARMS` unless boot recovery forces it. Added `reapplySilenceIfActive()`
+  for boot, `SukoonDnd` logs for apply/restore/drop, channel creation inside
+  `notifySafe`, default alert sound/vibration on reminders/log cards, and the
+  proper monochrome `ic_stat_sukoon` status icon.
+- `android/.../PrayerAlarmScheduler.kt`: `exactOrBest()` logs exact-permission
+  fallback; `scheduleAll`/`rescheduleAfterBoot` take `catchUp` and a separate
+  `forceRestore`; catch-up silences the remainder of a window when booting or
+  changing time inside one; log nudges/night-log/qaza reminders now use
+  `exactOrBest`.
+- `android/.../Receivers.kt`: boot runs catch-up + `reapplySilenceIfActive`;
+  package-replace re-arms; new `ExactAlarmPermissionReceiver` re-arms the
+  moment "Alarms & reminders" is granted; time/timezone changes catch up;
+  receiver logs record success/late/cannot-silence.
+- `android/.../MainActivity.kt`: creates channels at startup; awaits the
+  `POST_NOTIFICATIONS` dialog via `onRequestPermissionsResult`; detects
+  permanent denial and opens notification settings; adds `openAppSettings` and
+  fallbacks for exact-alarm/DND/battery screens; status uses
+  `areNotificationsEnabled()`.
+- `android/.../NativeState.kt`: stores `notif_perm_asked`.
+- `AndroidManifest.xml`: registers `ExactAlarmPermissionReceiver`; new
+  `res/drawable/ic_stat_sukoon.xml` and `res/raw/keep.xml` (release shrinking).
+- `lib/native/dnd_channel.dart`: `coreGranted` now requires notifications;
+  `requestPostNotifications()` returns the real result; added
+  `openAppSettings()`.
+- `lib/prayer/jamat_offset.dart`: pure `nextSilenceTarget(...)` finds the next
+  actual jamat/silence time.
+- `lib/features/home/home_screen.dart`: shows the next real auto-silence target
+  (`{prayer} auto-silent at {time}`), including the adhan→jamat gap, and
+  refreshes native status when a target passes.
+- `lib/features/settings/primers.dart` + both ARBs: scrollable permission sheet,
+  OEM background/autostart guidance, "Open app settings", corrected copy.
+- Tests: `test/next_silence_test.dart` (4) and `test/dnd_status_test.dart` (2).
+
+**Validation.** `flutter analyze`: 0 issues. `flutter test`: **197 passed**
+(191 → 197). `:app:compileDebugKotlin` and `:app:assembleDebug`: BUILD
+SUCCESSFUL; APK at `build/app/outputs/flutter-apk/app-debug.apk`.
+`build/l10n_untranslated.txt` is `{}`.
+
+**Platform note.** This fix is Android-only. iOS does not expose a public API
+for an app to toggle the ringer or Do Not Disturb programmatically; the iOS
+runner is still the stock Flutter scaffold with no native scheduler. iPhone
+users must use iOS Focus/Silent mode manually (or Shortcuts automation).
 
 
 

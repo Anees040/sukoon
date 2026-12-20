@@ -23,7 +23,7 @@ class DndStatus {
   /// Epoch millis when the current silence ends, or -1.
   final int sessionEndMillis;
 
-  bool get coreGranted => policyGranted && exactAllowed;
+  bool get coreGranted => policyGranted && exactAllowed && notifGranted;
 
   static const unknown = DndStatus(
     policyGranted: false,
@@ -96,9 +96,22 @@ class DndChannel {
     } catch (_) {}
   }
 
-  static Future<void> requestPostNotifications() async {
+  /// Returns true once notifications are allowed. On Android 13+ this waits
+  /// for the system dialog result; if permission was permanently denied the
+  /// native side opens the app's notification settings instead.
+  static Future<bool> requestPostNotifications() async {
     try {
-      await _ch.invokeMethod<void>('requestPostNotifications');
+      return await _ch.invokeMethod<bool>('requestPostNotifications') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Opens Android's App info screen (reachable OEM autostart controls live
+  /// next to or inside it on Tecno/HiOS, Infinix, Xiaomi and Samsung).
+  static Future<void> openAppSettings() async {
+    try {
+      await _ch.invokeMethod<void>('openAppSettings');
     } catch (_) {}
   }
 

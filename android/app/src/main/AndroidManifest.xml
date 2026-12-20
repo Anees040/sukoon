@@ -69,5 +69,13 @@
                 <action android:name="android.intent.action.TIME_SET" />
             </intent-filter>
         </receiver>
+
+        <!-- Android 12+ sends this when the user grants "Alarms & reminders".
+             Re-arm immediately so the next silence becomes exact. -->
+        <receiver android:name=".ExactAlarmPermissionReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Calendar
@@ -77,6 +78,8 @@ object PrayerAlarmScheduler {
 
     private const val DEFAULT_ARM_HORIZON_HOURS = 48
 
+    private const val TAG = "SukoonAlarm"
+
     private fun am(ctx: Context): AlarmManager =
         ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
@@ -86,6 +89,7 @@ object PrayerAlarmScheduler {
     fun syncSchedule(ctx: Context, json: String) {
         NativeState.setScheduleJson(ctx, json)
         scheduleAll(ctx)
+        Log.i(TAG, "schedule synced exact=${canScheduleExact(ctx)}")
     }
 
     // ---- plumbing ----
@@ -106,9 +110,14 @@ object PrayerAlarmScheduler {
             if (canScheduleExact(ctx)) {
                 manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pi)
             } else {
+                Log.w(
+                    TAG,
+                    "exact alarm access missing; inexact fallback at=$atMillis",
+                )
                 manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pi)
             }
-        } catch (_: SecurityException) {
+        } catch (e: SecurityException) {
+            Log.w(TAG, "exact alarm denied; inexact fallback", e)
             manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, pi)
         }
     }
@@ -208,11 +217,11 @@ object PrayerAlarmScheduler {
      * them; that left the phone in DND with nothing to switch it back, while the
      * app's own status card insisted no session was running.
      */
-    private fun reconcileSession(ctx: Context) {
+    private fun reconcileSession(ctx: Context, forceRestore: Boolean = false) {
         if (!NativeState.sessionActive(ctx)) return
         val end = NativeState.sessionEnd(ctx)
         if (end <= System.currentTimeMillis()) {
-            DndController.restoreRinger(ctx)
+            DndController.restoreRinger(ctx, force = forceRestore)
         } else {
             armSessionRestore(ctx, end)
         }
@@ -262,14 +271,18 @@ object PrayerAlarmScheduler {
 
     // ---- the big one ----
 
-    fun scheduleAll(ctx: Context) {
+    fun scheduleAll(
+        ctx: Context,
+        catchUp: Boolean = false,
+        forceRestore: Boolean = false,
+    ) {
         cancelScheduledAlarms(ctx)
         try {
-            armFromPayload(ctx)
+            armFromPayload(ctx, catchUp)
         } finally {
             // Always, even when there is no payload or the master switch is off:
             // a phone left silenced must get its ringer back regardless.
-            reconcileSession(ctx)
+            reconcileSession(ctx, forceRestore = forceRestore)
             // And the heartbeat that will do all of this again tomorrow.
             armDailyRoll(ctx)
         }
@@ -296,7 +309,7 @@ object PrayerAlarmScheduler {
         )
     }
 
-    private fun armFromPayload(ctx: Context) {
+    private fun armFromPayload(ctx: Context, catchUp: Boolean) {
         val json = NativeState.scheduleJson(ctx) ?: return
         val payload = try {
             JSONObject(json)
@@ -310,7 +323,7 @@ object PrayerAlarmScheduler {
         // master switch being off — this used to return early for all of them,
         // which quietly killed the nightly reminder along with the silencing.
         if (payload.optBoolean("masterEnabled", false)) {
-            armSilenceWindows(ctx, payload, now)
+            armSilenceWindows(ctx, payload, now, catchUp)
         }
         armLogReminders(ctx, payload, now)
         armNightLog(ctx, payload, now)
@@ -325,7 +338,12 @@ object PrayerAlarmScheduler {
         return now + hours * 3_600_000L
     }
 
-    private fun armSilenceWindows(ctx: Context, payload: JSONObject, now: Long) {
+    private fun armSilenceWindows(
+        ctx: Context,
+        payload: JSONObject,
+        now: Long,
+        catchUp: Boolean,
+    ) {
         val notifEnabled = payload.optBoolean("notifEnabled", true)
         val preAzanMinutes = payload.optInt("preAzanMinutes", 0)
 
@@ -372,6 +390,22 @@ object PrayerAlarmScheduler {
                             .putExtra("id", DndController.NOTIF_ID_PRE_AZAN)
                         exactOrBest(ctx, preAt, broadcastPi(ctx, RC_PRE_BASE + idx, pi))
                     }
+                }
+            } else if (catchUp && DndController.enableSilenceUntil(ctx, end)) {
+                // Phone was off or just booted inside a prayer window: cover the
+                // remainder instead of missing the whole window.
+                Log.i(TAG, "catch-up silence until $end")
+                if (notifEnabled) {
+                    DndController.showSilenceNotification(
+                        ctx,
+                        inst.optString("notifTitle"),
+                        inst.optString("notifBody"),
+                        endNowLabel,
+                        inst.optString("prayer"),
+                        delay15Label,
+                        delay30Label,
+                        end - start,
+                    )
                 }
             }
 
@@ -427,7 +461,7 @@ object PrayerAlarmScheduler {
                 .putExtra("prayedLabel", prayedLabel)
                 .putExtra("jamaatLabel", jamaatLabel)
                 .putExtra("savedLabel", savedLabel)
-            inexact(ctx, at, broadcastPi(ctx, RC_LOG_BASE + idx, li))
+            exactOrBest(ctx, at, broadcastPi(ctx, RC_LOG_BASE + idx, li))
             idx++
         }
     }
@@ -445,7 +479,7 @@ object PrayerAlarmScheduler {
             .putExtra("title", block.str("title", "Today's namaz"))
             .putExtra("body", block.str("body", ""))
             .putExtra("id", DndController.NOTIF_ID_NIGHT_LOG)
-        inexact(
+        exactOrBest(
             ctx,
             nextDailyAt(block.optInt("hour", 21), block.optInt("minute", 45), now),
             broadcastPi(ctx, RC_NIGHT_LOG, ri),
@@ -462,7 +496,7 @@ object PrayerAlarmScheduler {
         // One-shot, re-armed by the nightly roll and by every app open, rather
         // than setInexactRepeating: repeating alarms are not allowWhileIdle, so
         // in Doze a 9 PM reminder could surface at 2 AM.
-        inexact(
+        exactOrBest(
             ctx,
             nextDailyAt(block.optInt("hour", 21), block.optInt("minute", 0), now),
             broadcastPi(ctx, RC_REMINDER, ri),
@@ -528,5 +562,9 @@ object PrayerAlarmScheduler {
      * After reboot, clock change or app update: re-arm everything.
      * [scheduleAll] also finishes or re-arms an interrupted session.
      */
-    fun rescheduleAfterBoot(ctx: Context) = scheduleAll(ctx)
+    fun rescheduleAfterBoot(
+        ctx: Context,
+        catchUp: Boolean = false,
+        forceRestore: Boolean = false,
+    ) = scheduleAll(ctx, catchUp, forceRestore)
 }

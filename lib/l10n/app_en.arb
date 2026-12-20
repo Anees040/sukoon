@@ -43,9 +43,10 @@
   "@countdownNow": {
     "description": "Shown in place of the countdown the moment it reaches zero, i.e. the prayer time has arrived."
   },
-  "homeAutoSilenceAt": "Auto-silent at {time} for {minutes} min",
-  "@homeAutoSilenceAt": {
+  "homeNextSilenceAt": "{prayer} auto-silent at {time} for {minutes} min",
+  "@homeNextSilenceAt": {
     "placeholders": {
+      "prayer": { "type": "String" },
       "time": { "type": "String" },
       "minutes": { "type": "int" }
     }
@@ -55,7 +56,7 @@
     "placeholders": { "time": { "type": "String" } }
   },
   "homePermissionTitle": "Permissions needed",
-  "homePermissionBody": "Sukoon needs Do Not Disturb access to silence your phone at prayer times.",
+  "homePermissionBody": "Sukoon needs Do Not Disturb access, exact alarms and notification permission to silence your phone and show reminders at prayer times.",
   "homeFixNow": "Fix now",
   "masterTitle": "Auto-silent at prayer times",
   "masterOffHint": "Nothing will be silenced while this is off.",
@@ -122,9 +123,9 @@
   "primerDndTitle": "Do Not Disturb access",
   "primerDndBody": "To silence your phone and restore it afterwards.",
   "primerExactTitle": "Exact alarms",
-  "primerExactBody": "So silence starts exactly at azan time.",
+  "primerExactBody": "So silence starts on time. Allow 'Alarms & reminders' in the next screen.",
   "primerNotifTitle": "Notifications",
-  "primerNotifBody": "A small note while your phone is silent.",
+  "primerNotifBody": "For the silence note, azan heads-up and prayer reminders.",
   "primerAllow": "Allow",
   "primerDone": "Done",
   "primerSkip": "Skip for now",
@@ -144,6 +145,14 @@
   "permBattery": "Background (battery)",
   "permNotif": "Notifications",
   "permFix": "Fix",
+  "permOemHint": "On Tecno, Infinix, Xiaomi or Samsung, also allow Autostart and background activity for Sukoon in phone settings.",
+  "@permOemHint": {
+    "description": "Shown in the permission sheet; OEM battery managers kill alarms unless the app is also allowed to autostart."
+  },
+  "permOpenAppSettings": "Open app settings",
+  "@permOpenAppSettings": {
+    "description": "Opens Android's App info screen so OEM background/autostart settings are reachable."
+  },
 
   "sectionSilent": "Auto-silent",
   "sectionPrayerTimes": "Prayer times",

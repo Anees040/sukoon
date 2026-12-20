@@ -20,6 +20,7 @@ object NativeState {
     private const val KEY_SESSION_END = "session_end"
     private const val KEY_PENDING_OFFSETS = "pending_offsets"
     private const val KEY_PENDING_LOGS = "pending_logs"
+    private const val KEY_NOTIF_ASKED = "notif_perm_asked"
 
     /** A tap-driven queue can never legitimately get long. */
     private const val MAX_PENDING_OFFSETS = 40
@@ -45,6 +46,14 @@ object NativeState {
 
     fun setSavedFilter(ctx: Context, filter: Int) {
         prefs(ctx).edit().putInt(KEY_SAVED_FILTER, filter).apply()
+    }
+
+    /** True once Android has shown the POST_NOTIFICATIONS dialog at least once. */
+    fun notifPermissionAsked(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_NOTIF_ASKED, false)
+
+    fun setNotifPermissionAsked(ctx: Context) {
+        prefs(ctx).edit().putBoolean(KEY_NOTIF_ASKED, true).apply()
     }
 
     fun sessionActive(ctx: Context): Boolean =

@@ -1,13 +1,17 @@
 package com.anees.sukoon
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -19,6 +23,11 @@ import io.flutter.plugin.common.MethodChannel
  * the wrappers in lib/native/ and lib/qibla/.
  */
 class MainActivity : FlutterActivity() {
+    companion object {
+        private const val TAG = "SukoonDnd"
+        private const val REQ_POST_NOTIFICATIONS = 100
+    }
+
     /**
      * Held so [onDestroy] can unregister the sensor listener.
      *
@@ -30,8 +39,12 @@ class MainActivity : FlutterActivity() {
      */
     private var compass: SukoonCompass? = null
 
+    /** Held until the POST_NOTIFICATIONS system dialog returns a result. */
+    private var pendingNotifResult: MethodChannel.Result? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        DndController.ensureChannels(this)
 
         val compassHandler = SukoonCompass(this)
         compass = compassHandler
@@ -50,6 +63,7 @@ class MainActivity : FlutterActivity() {
                                 Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
                             )
                         } catch (_: Exception) {
+                            openAppDetailsSettings()
                         }
                         result.success(null)
                     }
@@ -62,7 +76,14 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "requestPostNotifications" -> {
-                        requestPostNotifications()
+                        requestPostNotifications(result)
+                    }
+                    "openNotificationSettings" -> {
+                        openNotificationSettings()
+                        result.success(null)
+                    }
+                    "openAppSettings" -> {
+                        openAppDetailsSettings()
                         result.success(null)
                     }
                     "requestIgnoreBatteryOptimizations" -> {
@@ -130,7 +151,24 @@ class MainActivity : FlutterActivity() {
         DndController.restoreIfLapsed(this)
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            Log.i(TAG, "POST_NOTIFICATIONS result granted=$granted")
+            pendingNotifResult?.success(granted)
+            pendingNotifResult = null
+        }
+    }
+
     override fun onDestroy() {
+        pendingNotifResult?.success(false)
+        pendingNotifResult = null
         compass?.dispose()
         compass = null
         super.onDestroy()
@@ -145,19 +183,90 @@ class MainActivity : FlutterActivity() {
             "policyGranted" to DndController.isPolicyAccessGranted(this),
             "exactAllowed" to PrayerAlarmScheduler.canScheduleExact(this),
             "batteryExempt" to pm.isIgnoringBatteryOptimizations(packageName),
-            "notifGranted" to NotificationManagerCompat.from(this).areNotificationsEnabled(),
+            "notifGranted" to areNotificationsAllowed(),
             "sessionActive" to active,
             "sessionEnd" to end,
         )
     }
 
-    private fun requestPostNotifications() {
-        if (Build.VERSION.SDK_INT >= 33) {
+    private fun areNotificationsAllowed(): Boolean =
+        NotificationManagerCompat.from(this).areNotificationsEnabled()
+
+    private fun requestPostNotifications(result: MethodChannel.Result) {
+        val compat = NotificationManagerCompat.from(this)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            // Below Android 13 there is no runtime permission; if notifications
+            // were blocked at app level, only system settings can undo it.
+            if (!compat.areNotificationsEnabled()) {
+                openNotificationSettings()
+                result.success(false)
+            } else {
+                result.success(true)
+            }
+            return
+        }
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(compat.areNotificationsEnabled())
+            return
+        }
+        // Permanently denied ("don't ask again"): the system dialog will not
+        // show, so send the user straight to the app's notification settings.
+        if (NativeState.notifPermissionAsked(this) &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            )
+        ) {
+            Log.i(TAG, "POST_NOTIFICATIONS permanently denied; opening settings")
+            openNotificationSettings()
+            result.success(false)
+            return
+        }
+        NativeState.setNotifPermissionAsked(this)
+        pendingNotifResult?.success(false)
+        pendingNotifResult = result
+        try {
             ActivityCompat.requestPermissions(
                 this,
-                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
-                100,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_POST_NOTIFICATIONS,
             )
+        } catch (e: Exception) {
+            Log.w(TAG, "requestPermissions failed", e)
+            pendingNotifResult = null
+            openNotificationSettings()
+            result.success(false)
+        }
+    }
+
+    private fun openNotificationSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            openAppDetailsSettings()
+            return
+        }
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            )
+        } catch (_: Exception) {
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun openAppDetailsSettings() {
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                )
+            )
+        } catch (_: Exception) {
         }
     }
 
@@ -171,18 +280,26 @@ class MainActivity : FlutterActivity() {
             try {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             } catch (_: Exception) {
+                openAppDetailsSettings()
             }
         }
     }
 
     private fun requestExactAlarmAccess() {
-        if (Build.VERSION.SDK_INT >= 31) {
+        if (Build.VERSION.SDK_INT < 31) return
+        val candidates = listOf(
+            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+                .setData(Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:$packageName")),
+        )
+        for (intent in candidates) {
             try {
-                startActivity(
-                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
-                        .setData(Uri.parse("package:$packageName"))
-                )
+                startActivity(intent)
+                return
             } catch (_: Exception) {
+                // Try the next, less specific settings screen.
             }
         }
     }
